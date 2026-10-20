@@ -220,6 +220,50 @@ test("rejects non-finite, fractional and out-of-range queue configuration", asyn
   }
 });
 
+test("rejects a constructor wait timeout above the runtime timer maximum", () => {
+  assert.throws(() => new ConcurrencyQueue(1, "overflow", { timeoutMs: 2147483648 }), {
+    name: "RangeError",
+    message: "timeoutMs must be an integer between 1 and 2147483647",
+  });
+});
+
+test("rejects a per-acquire wait timeout above the runtime timer maximum", async () => {
+  const queue = new ConcurrencyQueue(1);
+  const release = await queue.acquire();
+  try {
+    await assert.rejects(queue.acquire(0, { timeoutMs: 2147483648 }), {
+      name: "RangeError",
+      message: "timeoutMs must be an integer between 1 and 2147483647",
+    });
+  } finally {
+    release();
+  }
+  assert.equal(queue.getStats().queued, 0);
+});
+
+test("maximum accepted wait timers remain queued without overflow warnings and clear promptly", async () => {
+  const warnings = [];
+  const onWarning = warning => warnings.push(warning);
+  process.on("warning", onWarning);
+  const queue = new ConcurrencyQueue(1, "maximum", { timeoutMs: 2147483647 });
+  const release = await queue.acquire();
+  const waiters = [queue.acquire(), queue.acquire(0, { timeoutMs: 2147483647 })]
+    .map(waiting => waiting.then(() => null, error => error));
+  try {
+    // Exercise real runtime timers: an overflow would expire at 1 ms.
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(queue.getStats().queued, 2);
+    assert.deepEqual(warnings, []);
+  } finally {
+    queue.clearQueue();
+    release();
+    process.removeListener("warning", onWarning);
+  }
+  for (const error of await Promise.all(waiters)) assert.equal(error?.code, "QUEUE_CLEARED");
+  assert.equal(queue.getStats().running, 0);
+  assert.equal(queue.getStats().queued, 0);
+});
+
 test("manager selects queues only from actual thinking state and does not retry", async () => {
   const manager = ModelConcurrencyManager.getInstance();
   assert.equal(getConfig().thinkingConcurrency, config.thinkingConcurrency);

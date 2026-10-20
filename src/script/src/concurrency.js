@@ -34,6 +34,13 @@ function positiveInteger(value, name, min = 1) {
   return value;
 }
 
+function waitTimeout(value) {
+  if (!Number.isSafeInteger(value) || value < 1 || value > 2147483647) {
+    throw new RangeError("timeoutMs must be an integer between 1 and 2147483647");
+  }
+  return value;
+}
+
 function queueError(message, code, status, cause) {
   const error = new Error(message, { cause });
   error.name = code === "REQUEST_ABORTED" ? "AbortError" : "QueueError";
@@ -50,7 +57,7 @@ export class ConcurrencyQueue {
   constructor(maxConcurrency = 2, name = "default", { maxQueueSize = config.maxQueueSize, timeoutMs = config.queueTimeoutMs } = {}) {
     this.maxConcurrency = positiveInteger(maxConcurrency, "maxConcurrency");
     this.maxQueueSize = positiveInteger(maxQueueSize, "maxQueueSize", 0);
-    this.timeoutMs = positiveInteger(timeoutMs, "timeoutMs");
+    this.timeoutMs = waitTimeout(timeoutMs);
     this.name = name;
     this.running = 0;
     this.queue = [];
@@ -86,7 +93,7 @@ export class ConcurrencyQueue {
   }
 
   async acquire(priority = 0, { signal, timeoutMs = this.timeoutMs } = {}) {
-    positiveInteger(timeoutMs, "timeoutMs");
+    waitTimeout(timeoutMs);
     if (signal?.aborted) throw aborted(signal);
     if (this.running < this.maxConcurrency) {
       this._totalQueued++;

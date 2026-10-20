@@ -1,44 +1,9 @@
-﻿import "./polyfill.js";
+﻿import { config as runtimeConfig } from "./polyfill.js";
 // ── Crash guards: catch unhandled errors so the process stays alive ──
 process.on("uncaughtException", (e) => { try { process.stderr.write(`[Snet] FATAL uncaughtException: ${e?.message || e}\r\n${e?.stack?.slice(0,500)}\r\n`); } catch {} });
 process.on("unhandledRejection", (reason) => { try { process.stderr.write(`[Snet] FATAL unhandledRejection: ${reason?.message || reason}\r\n`); } catch {} });
 const _isDebug = () => { const v = process.env.DEBUG; return v === "1" || v === "true" || v === "yes"; };
 if (_isDebug()) try { process.stderr.write(`[Snet] startup pid=${process.pid} argv=${JSON.stringify(process.argv)}\r\n`); } catch (e) { /* stderr may not be available early */ }
-
-// 1b. Crypto polyfill (Node.js < 19)
-if (typeof crypto === 'undefined' || typeof crypto.randomUUID !== 'function') {
-  const nodeCrypto = await import("node:crypto");
-  globalThis.crypto = globalThis.crypto || {};
-  globalThis.crypto.randomUUID = nodeCrypto.randomUUID;
-}
-
-// 2. Fetch Polyfill (Try native, then undici)
-if (typeof fetch === 'undefined') {
-  try {
-    const mod = await import('undici');
-    globalThis.fetch = mod.fetch;
-    globalThis.Request = mod.Request;
-    globalThis.Response = mod.Response;
-    globalThis.Headers = mod.Headers;
-    if (!globalThis.TransformStream && mod.TransformStream) {
-      globalThis.TransformStream = mod.TransformStream;
-    }
-    if (!globalThis.ReadableStream && mod.ReadableStream) {
-      globalThis.ReadableStream = mod.ReadableStream;
-    }
-  } catch (e) {
-    console.error("\n[FATAL] Missing 'undici' package. Please run: npm install undici\n");
-    process.exit(1);
-  }
-}
-
-// 2b. Stream polyfills (Node.js < 18)
-if (typeof TransformStream === 'undefined') {
-  try { const { TransformStream: TS } = await import("node:stream/web"); globalThis.TransformStream = TS; } catch (e) { /* TransformStream not available */ }
-}
-if (typeof ReadableStream === 'undefined') {
-  try { const { ReadableStream: RS } = await import("node:stream/web"); globalThis.ReadableStream = RS; } catch (e) { /* ReadableStream not available */ }
-}
 
 import { Hono } from "hono";
 import { stream } from "hono/streaming";
@@ -89,105 +54,6 @@ const logReq = (c) => {
   log(`${c.req.method} ${path} ${extras ? `| ${extras}` : ""}`);
 };
 const err = (msg) => logErr(msg);
-
-// Auto-create .env if missing
-await (async () => {
-  try {
-    const fs = await import("node:fs");
-    if (!fs.existsSync(".env")) {
-      fs.writeFileSync(".env", `# ============================================================
-#  Snet Copilot Proxy — Configuration
-# ============================================================
-#  所有配置均设有合理默认值，按需修改即可。
-#  All settings have sensible defaults. Only change what you need.
-# ============================================================
-
-# --- Model Selection ---
-DEFAULT_MODEL=ds/deepseek-v4-pro
-
-# --- Server ---
-SERVER_HOST=127.0.0.1
-SERVER_PORT=11434
-
-# --- DeepSeek API ---
-DEEPSEEK_BASE_URL=https://api.deepseek.com
-DEEPSEEK_API_KEY=
-
-# --- MiMo API ---
-MIMO_BASE_URL=https://api.xiaomimimo.com/v1
-MIMO_API_KEY=
-
-# --- Logging ---
-REQUEST_LOG=true
-DEBUG=false
-
-# --- Compression (off/lite/caveman/rtk/ultra/delta/stacked/aggressive/standard) ---
-COMPRESSION_LEVEL=off
-
-# --- Concurrency ---
-CONCURRENCY_THINKING=5
-CONCURRENCY_STANDARD=15
-RETRY_MAX=6
-THINKING_TIMEOUT_MS=300000
-REQUEST_TIMEOUT_MS=300000
-
-# --- Context & Tool Output ---
-DEFAULT_CONTEXT_LENGTH=262144
-DEFAULT_TEMPERATURE=0.1
-MAX_TOOL_OUTPUT_CHARS=12000
-MESSAGES_PAGING=0
-
-# --- Session Keepalive ---
-SESSION_KEEPALIVE_ENABLED=true
-SESSION_KEEPALIVE_INTERVAL_MS=60000
-SESSION_KEEPALIVE_IDLE_TIMEOUT_MS=1800000
-
-# --- Language ---
-SNET_LANGUAGE=zh
-`);
-      log(t("creatingEnv"));
-    }
-  } catch (e) { /* intentionally ignored */ }
-})();
-
-// ── Load .env into process.env (Node.js doesn't auto-load .env like Bun) ──
-{
-  try {
-    const fs = await import("node:fs");
-    const path = await import("node:path");
-    const cwd = process.cwd();
-
-    // Search for .env: parent (source dir) first, then cwd (build dir)
-    const parentEnv = path.resolve(cwd, "..", ".env");
-    const candidates = [parentEnv, ".env"];
-
-    for (const envFile of candidates) {
-      if (!fs.existsSync(envFile)) continue;
-      const rawBuf = fs.readFileSync(envFile);
-      const envContent = rawBuf[0] === 0xEF && rawBuf[1] === 0xBB && rawBuf[2] === 0xBF
-        ? rawBuf.toString("utf8", 3) : rawBuf.toString("utf8");
-      let loaded = 0;
-      for (const line of envContent.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith("#")) continue;
-        const eqIdx = trimmed.indexOf("=");
-        if (eqIdx < 1) continue;
-        const key = trimmed.slice(0, eqIdx).trim();
-        let val = trimmed.slice(eqIdx + 1).trim();
-        if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-          val = val.slice(1, -1);
-        }
-        if (!val) continue;
-        process.env[key] = val;
-        loaded++;
-      }
-      if (loaded > 0) break;
-    }
-    globalThis.Bun = { env: { ...process.env } };
-  } catch (e) { /* intentionally ignored */ }
-}
-
-// No API key needed — free tier works without
 
 const app = new Hono();
 // ── 辅助函数 ──
@@ -2326,8 +2192,8 @@ app.all("*", c => {
 let serverRef = null;
 
 // Port check: if taken (e.g. Ollama), try next
-let port = config.port;
-const host = config.host;
+let port = runtimeConfig.port;
+const host = runtimeConfig.host;
 
 // IIFE wrapper — Node.js 26.1.0 doesn't support top-level await in bare blocks
 (async () => {

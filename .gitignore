@@ -29,4 +29,11 @@ bld/
 
 # Environment files (contains API keys)
 .env
+.env.*
+!.env.example
+node_modules/
+.cache/
+.dist/
+coverage/
+*.log
 .worktrees/

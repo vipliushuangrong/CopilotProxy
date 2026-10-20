@@ -1,6 +1,9 @@
-// 跨运行时兼容性 polyfill
-// 确保 Bun 全局 API 在 Node.js 环境下也能使用
-// NOTE: Bun.env is re-snapshot from process.env in server.js after .env loading.
+import { loadConfig } from "./config.js";
+
+// Load before legacy modules read environment values during initialization.
+export const config = loadConfig();
+
+// Temporary environment bridge for legacy modules; preserve native Bun APIs.
 if (typeof Bun === 'undefined') {
-  globalThis.Bun = { env: { ...process.env } };
+  globalThis.Bun = { env: process.env };
 }

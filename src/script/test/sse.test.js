@@ -18,8 +18,16 @@ test("SSE preserves split UTF-8, CRLF, multi-data JSON, comments and the final u
 });
 
 test("SSE exposes the DONE sentinel and never swallows upstream errors or malformed data", async () => {
-  const { parseSSE } = await load();
-  assert.deepEqual(await collect(parseSSE(bytes('data: [DONE]\n\n'))), [{ done: true }]);
+  const { parseSSE, SSE_DONE } = await load();
+  assert.equal(typeof SSE_DONE, "symbol");
+  for (const ending of ["", "\n\n", "\r\n\r\n"]) {
+    const values = await collect(parseSSE(bytes('data: [DONE]' + ending)));
+    assert.equal(values.length, 1);
+    assert.equal(values[0], SSE_DONE);
+  }
+  const ordinaryJSON = (await collect(parseSSE(bytes('data: {"done":true}\n\n'))))[0];
+  assert.deepEqual(ordinaryJSON, { done: true });
+  assert.notEqual(ordinaryJSON, SSE_DONE);
   for (const text of ['data: {"error":{"message":"private provider error"}}\n\n', 'event: error\ndata: {"message":"failed"}\n\n', 'event: error\ndata:\n\n', 'data: {broken}\n\n']) {
     await assert.rejects(collect(parseSSE(bytes(text))), e => e.status === 502);
   }

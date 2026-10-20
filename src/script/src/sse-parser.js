@@ -31,7 +31,10 @@ export async function* readUpstreamBytes(body, { signal, maxBytes = config.maxUp
   }
 }
 
-/** Parsed JSON data records; the OpenAI [DONE] marker is {done:true}. */
+// JSON data cannot impersonate this literal protocol marker.
+export const SSE_DONE = Symbol("SSE_DONE");
+
+/** Parsed JSON data records, or SSE_DONE for the literal OpenAI [DONE] marker. */
 export async function* parseSSE(body, options = {}) {
   const decoder = new TextDecoder("utf-8", { fatal: true });
   let buffer = "", data = [], event = "";
@@ -41,7 +44,7 @@ export async function* parseSSE(body, options = {}) {
     data = []; event = "";
     if (type === "error") throw upstreamError("upstream_error", "Upstream stream returned an error");
     if (!payload) return;
-    if (payload === "[DONE]") return { done: true };
+    if (payload === "[DONE]") return SSE_DONE;
     let value;
     try { value = JSON.parse(payload); } catch { throw upstreamError("invalid_upstream_sse", "Upstream stream returned invalid JSON"); }
     if (!value || typeof value !== "object" || Array.isArray(value)) throw upstreamError("invalid_upstream_sse", "Upstream stream returned an invalid record");

@@ -227,6 +227,18 @@ test("JSON byte reads share cancellation and SSE requires both termination marke
   }
 });
 
+test("JSON done fields cannot impersonate the literal SSE terminator or populate the reasoning cache", async () => {
+  for (const forged of [{ done: true }, { done: true, choices: [] }]) {
+    const store = createReasoningStore();
+    const h = await setup(async () => sse([chunk({ content: "partial", reasoning_content: "must not cache" }, "stop"), forged]), { reasoningStore: store });
+    const events = [];
+    await assert.rejects(async () => { for await (const event of h.execute(request({ sessionId: "explicit-session" }))) events.push(event); }, e => e.status === 502);
+    assert.equal(events.some(event => event.type === "done"), false);
+    assert.equal(store.size, 0);
+    assert.equal(h.queue.running, 0);
+  }
+});
+
 test("HTTP provider errors redact decoded credential literals, including JSON escapes", async () => {
   const secret = 'fixture"\\secret';
   const h = await setup(async () => Response.json({ error: { message: "Auth failed " + secret } }, { status: 401 }), { deepseekApiKey: secret });

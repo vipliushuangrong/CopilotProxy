@@ -6,7 +6,7 @@ import { normalizeToolCall } from "./tool-extractor.js";
 import { compressToolDefinitions, validateCompressionLevel } from "./token-optimizer.js";
 import { restoreReasoningHistory } from "./reasoning-replay.js";
 import { _crossReqReasoningCache, createReasoningHistory } from "./reasoning-cache.js";
-import { parseSSE, readUpstreamBytes, abortError } from "./sse-parser.js";
+import { parseSSE, SSE_DONE, readUpstreamBytes, abortError } from "./sse-parser.js";
 
 const MAX_TIMER = 2147483647;
 export class APIError extends Error {
@@ -176,7 +176,7 @@ export function createProviderTransport({ config = startupConfig, fetchImpl = gl
         const calls = new Map();
         let terminated = false;
         for await (const record of parseSSE(response.body, options)) {
-          if (record.done === true) { terminated = true; break; }
+          if (record === SSE_DONE) { terminated = true; break; }
           if (record.id !== undefined) id = record.id;
           if (record.created !== undefined) created = record.created;
           if (record.usage !== undefined) usage = record.usage;

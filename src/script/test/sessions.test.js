@@ -4,6 +4,7 @@ import * as cache from '../src/reasoning-cache.js';
 import * as replay from '../src/reasoning-replay.js';
 import * as tracker from '../src/session-tracker.js';
 import * as keepalive from '../src/session-keepalive.js';
+import { normalizeMessages } from '../src/message-pipeline.js';
 const scope = { sessionId: 'session-a', provider: 'deepseek', endpointFingerprint: 'endpoint-a', credentialFingerprint: 'account-a' };
 const assistant = { role: 'assistant', content: 'same reply', tool_calls: [{ id: 'a', type: 'function', function: { name: 'read', arguments: '{"path":"a"}' } }] };
 test('reasoning requires explicit complete scope and exact assistant/tool identity', () => {
@@ -65,6 +66,12 @@ test('required reasoning missing after restart errors; native reasoning wins ove
   assert.deepEqual(replay.restoreReasoningHistory([assistant], { store }), [assistant]);
   assert.throws(() => replay.restoreReasoningHistory([assistant], { store, required: true }), { code: 'missing_reasoning_history' });
 });
+test('nullable reasoning is absent for required policy but preserved when optional', () => {
+  const input = [{ role: 'assistant', content: 'Hello', reasoning_content: null }, { role: 'user', content: 'Continue' }];
+  const restore = required => replay.restoreReasoningHistory(normalizeMessages(input), { required });
+  assert.throws(() => restore(true), { code: 'missing_reasoning_history', status: 400 });
+  assert.deepEqual(restore(false), input);
+});
 test('local registries bound entries, expire every state type and shutdown', () => {
   assert.equal(typeof tracker.createSessionTracker, 'function');
   let now = 0; const state = tracker.createSessionTracker({ ttlMs: 10, maxEntries: 2, now: () => now });
@@ -85,4 +92,17 @@ test('keepalive retains bounded local metadata, expires idle state and stops all
   now = 10; tick(); assert.equal(manager.stats().sessions, 0); assert.equal(timers.size, 0);
   manager.trackSession('c', 'ds/model', [], 'VS'); manager.shutdown();
   assert.equal(timers.size, 0); assert.equal(manager.stats().sessions, 0);
+});
+test('maximum timer delay is scheduled unchanged without capping lazy expiration', () => {
+  let delay, tick, now = 0;
+  const manager = keepalive.createSessionKeepalive({ intervalMs: 2147483647, idleTimeoutMs: 2147483648, now: () => now,
+    setInterval: (callback, ms) => { tick = callback; delay = ms; return 1; }, clearInterval() {} });
+  manager.trackSession('max', 'model', [], 'test');
+  assert.equal(delay, 2147483647);
+  now = 2147483647; tick(); assert.equal(manager.stats().sessions, 1);
+  now = 2147483648; tick(); assert.equal(manager.stats().sessions, 0);
+  manager.shutdown();
+});
+test('timer delay above runtime maximum rejects before scheduling', () => {
+  assert.throws(() => keepalive.createSessionKeepalive({ intervalMs: 2147483648 }), RangeError);
 });

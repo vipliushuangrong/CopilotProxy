@@ -23,6 +23,7 @@ export function normalizeMessages(messages, { protocol = "openai", tools, sessio
       throw error("invalid_messages", "Content parts require an object with a type at index " + i);
     }
     for (const field of ["reasoning_content", "thinking"]) {
+      if (field === "reasoning_content" && message[field] === null) continue;
       if (message[field] !== undefined && typeof message[field] !== "string") throw error("invalid_messages", field + " must be a string");
     }
     if (protocol === "ollama" && message.thinking !== undefined) {

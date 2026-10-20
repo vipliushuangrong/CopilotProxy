@@ -5,6 +5,7 @@ export function createSessionKeepalive({ enabled = true, maxEntries = 1000, inte
   for (const value of [maxEntries, intervalMs, idleTimeoutMs]) {
     if (!Number.isSafeInteger(value) || value < 1) throw new RangeError("Session activity limits must be positive integers");
   }
+  if (intervalMs > 2147483647) throw new RangeError("Session activity interval exceeds the runtime timer limit of 2147483647 ms");
   const sessions = new Map();
   let timer;
   function stopIfEmpty() {

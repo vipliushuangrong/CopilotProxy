@@ -16,6 +16,13 @@ test('OpenAI normalization preserves full history in an independent clone', () =
   assert.deepEqual(actual, before);
   actual[1].content[0].text = 'changed'; assert.deepEqual(history, before);
 });
+test('nullable native reasoning stays lossless in ordinary history', () => {
+  const input = [{ role: 'assistant', content: 'Hello', reasoning_content: null }, { role: 'user', content: 'Continue' }];
+  const actual = pipeline.normalizeMessages(input);
+  assert.deepEqual(actual, input);
+  assert.deepEqual(optimizer.compressHistory(actual, 'off'), input);
+  assert.notEqual(actual[0], input[0]);
+});
 test('native reasoning and object arguments survive deterministic no-ID name association', () => {
   assert.equal(typeof pipeline.normalizeMessages, 'function');
   const input = [{ role: 'assistant', content: '', thinking: 'full reasoning', tool_calls: [

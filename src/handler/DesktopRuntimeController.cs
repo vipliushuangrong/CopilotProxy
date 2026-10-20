@@ -23,7 +23,7 @@ public sealed class DesktopRuntimeController(string scriptPath)
 
     public async Task<int> BuildAsync(Action<string> output, CancellationToken cancellationToken)
     {
-        var code = await CmdHandle.RunAsync(Path.Combine(scriptPath, "build.cmd"), output, cancellationToken);
+        var code = await CmdHandle.RunAsync(Path.Combine(scriptPath, "build.cmd"), output, cancellationToken).ConfigureAwait(false);
         var distConfig = Path.Combine(DistPath, ".env");
         if (code == 0 && !cancellationToken.IsCancellationRequested && File.Exists(Path.Combine(DistPath, "service.exe")) && !File.Exists(distConfig))
         {

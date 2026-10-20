@@ -138,7 +138,7 @@ npm.cmd --silent --prefix src/script run bench > local-load.json
 
 压测完全本地，不读取个人 `.env`。独立代理进程执行 1,000 请求/50 客户端、100 个 262,144 字符工具历史、队列饱和/取消和三轮 RSS 趋势，JSON 记录 TTFB、p50/p95、吞吐、RSS、队列与缓存。普通 `npm test` 仅选择 `*.test.js`，不会隐式压测。
 
-截至 2026-10-20：156 个 JS 测试、24 个 C# 测试与 VS Debug/Release 构建通过；真实账号 7 个聊天模型基础 JSON/SSE 14/14、5 个视觉模型两路径合计 10/10、7 个模型推理工具三轮对话通过。初始失败、截断、探针修正及具体运行时边界保留在[验证记录](docs/validation/2026-10-20-modernization.md)。这些结果不代表 GUI、实际 SCM、原生 32 位 Windows、无限时长内存稳定性或未来型号已经验收。
+截至 2026-10-20：156 个 JS 测试、25 个 C# 测试与 VS Debug/Release 构建通过；真实账号 7 个聊天模型基础 JSON/SSE 14/14、5 个视觉模型两路径合计 10/10、7 个模型推理工具三轮对话通过。初始失败、截断、探针修正及具体运行时边界保留在[验证记录](docs/validation/2026-10-20-modernization.md)。这些结果不代表 GUI、实际 SCM、原生 32 位 Windows、无限时长内存稳定性或未来型号已经验收。
 
 ## 界面截图
 

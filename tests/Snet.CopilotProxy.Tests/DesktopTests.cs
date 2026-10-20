@@ -290,25 +290,42 @@ public class DesktopTests : IDisposable
         finally { KillOwned(pid); }
     }
 
-    [Fact]
-    public async Task ShutdownDoesNotRequireTheCallingUiContextToPump()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ShutdownDoesNotRequireTheCallingUiContextToPump(bool throughDesktopController)
     {
-        var path = Script("ping -n 60 127.0.0.1 >nul");
+        var path = Path.Combine(directory, "build.cmd");
+        File.WriteAllText(path, "@echo off\r\npowershell.exe -NoProfile -Command \"Write-Output ('ready:' + $PID); Start-Sleep -Seconds 60\"\r\n");
         await Task.Run(() =>
         {
             var previous = SynchronizationContext.Current;
+            var context = new NonPumpingContext();
             using var cts = new CancellationTokenSource();
+            using var ready = new ManualResetEventSlim();
             int? pid = null;
             try
             {
-                SynchronizationContext.SetSynchronizationContext(new NonPumpingContext());
-                var run = CmdHandle.RunAsync(path, _ => { }, cts.Token, p => pid = p.Id);
+                SynchronizationContext.SetSynchronizationContext(context);
+                void Output(string line)
+                {
+                    if (line.StartsWith("ready:")) { pid = int.Parse(line[6..], CultureInfo.InvariantCulture); ready.Set(); }
+                }
+                // MainWindowModel stores the controller's returned task, not CmdHandle's.
+                var run = throughDesktopController
+                    ? new DesktopRuntimeController(directory).BuildAsync(Output, cts.Token)
+                    : CmdHandle.RunAsync(path, Output, cts.Token);
+                Assert.True(ready.Wait(TimeSpan.FromSeconds(5)), "Owned child did not become ready.");
                 cts.Cancel();
-                run.WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+                var completed = SpinWait.SpinUntil(() => run.IsCompleted, TimeSpan.FromSeconds(3));
                 Assert.False(IsRunning(pid!.Value));
+                Assert.True(completed, $"Build task needs the blocked UI context; queued continuations: {context.Posts}");
+                run.GetAwaiter().GetResult();
+                Assert.Equal(0, context.Posts);
             }
             finally
             {
+                cts.Cancel();
                 SynchronizationContext.SetSynchronizationContext(previous);
                 if (pid.HasValue) KillOwned(pid.Value);
             }
@@ -317,7 +334,9 @@ public class DesktopTests : IDisposable
 
     private sealed class NonPumpingContext : SynchronizationContext
     {
-        public override void Post(SendOrPostCallback d, object? state) { }
+        private int posts;
+        public int Posts => Volatile.Read(ref posts);
+        public override void Post(SendOrPostCallback d, object? state) => Interlocked.Increment(ref posts);
     }
 
     [Fact]

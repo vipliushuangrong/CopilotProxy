@@ -21,7 +21,7 @@ if exist "node_modules\hono\package.json" goto node_ready
 call npm.cmd ci --omit=dev --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org
 if errorlevel 1 exit /b %errorlevel%
 :node_ready
-node.exe --expose-gc --max-old-space-size=4096 src/server.js %*
+node.exe --expose-gc src/server.js %*
 :finished
 set "result=%errorlevel%"
 if "%result%"=="42" goto restart

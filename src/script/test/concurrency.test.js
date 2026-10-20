@@ -243,7 +243,7 @@ test("rejects a per-acquire wait timeout above the runtime timer maximum", async
 
 test("maximum accepted wait timers remain queued without overflow warnings and clear promptly", async () => {
   const warnings = [];
-  const onWarning = warning => warnings.push(warning);
+  const onWarning = warning => { if (warning.name === "TimeoutOverflowWarning") warnings.push(warning); };
   process.on("warning", onWarning);
   const queue = new ConcurrencyQueue(1, "maximum", { timeoutMs: 2147483647 });
   const release = await queue.acquire();

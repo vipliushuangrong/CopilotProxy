@@ -118,7 +118,7 @@ class Launcher
             string runtime = File.ReadAllText(Path.Combine(BaseDir, "runtime.txt")).Trim();
             if (runtime != "node" && runtime != "bun") throw new InvalidDataException("Unknown distribution runtime.");
             string exe = Path.Combine(BaseDir, runtime == "bun" ? "snet.exe" : "node.exe");
-            string command = runtime == "bun" ? "" : "--expose-gc --max-old-space-size=4096 src/server.js ";
+            string command = runtime == "bun" ? "" : "--expose-gc src/server.js ";
             command += String.Join(" ", Array.ConvertAll(arguments, Quote));
             var info = new ProcessStartInfo(exe, command) { WorkingDirectory = BaseDir, UseShellExecute = false };
             info.EnvironmentVariables["SNET_WRAPPED"] = "1";

@@ -125,23 +125,26 @@ async function port() {
   const server = http.createServer(); server.listen(0, "127.0.0.1"); await once(server, "listening");
   const value = server.address().port; await new Promise(r => server.close(r)); return value;
 }
-async function launchCheck(runtime) {
-  const dist = join(source, ".dist");
+async function launchCheck(runtime, sourceMode = false) {
+  const dist = sourceMode ? source : join(source, ".dist");
   const owner = http.createServer((_, res) => res.end("unrelated-owner"));
   owner.listen(0, "127.0.0.1"); await once(owner, "listening");
   let child;
   let launchIndex = 0;
   function launch() {
-    child = spawn(join(dist, "service.exe"), ["--plain"], { cwd: scratch, env: realEnv, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    const file = sourceMode ? process.env.ComSpec : join(dist, "service.exe");
+    const args = sourceMode ? ["/d", "/s", "/c", `""${join(source, "start.cmd")}" --plain"`] : ["--plain"];
+    child = spawn(file, args, { cwd: scratch, env: realEnv, windowsHide: true,
+      windowsVerbatimArguments: sourceMode, stdio: ["ignore", "pipe", "pipe"] });
     const started = child, stdout = [], stderr = [];
-    const capture = join(scratch, "commands", `${runtime}-foreground-${++launchIndex}`);
+    const capture = join(scratch, "commands", `${runtime}${sourceMode ? "-source" : ""}-foreground-${++launchIndex}`);
     started.output = "";
     started.stdout.on("data", c => { stdout.push(c); started.output += c; });
     started.stderr.on("data", c => { stderr.push(c); started.output += c; });
     started.done = new Promise(r => started.once("close", (code, signal) => {
       writeFileSync(capture + ".stdout.log", Buffer.concat(stdout));
       writeFileSync(capture + ".stderr.log", Buffer.concat(stderr));
-      writeFileSync(capture + ".exit.json", JSON.stringify({ file: join(dist, "service.exe"), args: ["--plain"], exitCode: code, signal }));
+      writeFileSync(capture + ".exit.json", JSON.stringify({ file, args, exitCode: code, signal }));
       r({ code, signal });
     }));
     return started;
@@ -172,6 +175,7 @@ async function launchCheck(runtime) {
     assert.equal(finished.code, 0, running.output);
     assert.match(running.output, new RegExp(`\\(${runtime}\\)`));
     assert.equal(await (await fetch(`http://127.0.0.1:${owner.address().port}`)).text(), "unrelated-owner");
+    if (sourceMode) return;
     const interrupted = launch();
     for (let i = 0; i < 200; i++) {
       try { if ((await fetch(url + "/health")).ok) break; } catch {}
@@ -212,6 +216,17 @@ try {
     assert.equal(existsSync(join(packagePath, "secret.txt")), false);
     assert.equal(existsSync(join(packagePath, runtime === "bun" ? "node.exe" : "snet.exe")), false);
     if (runtime === "node") {
+      const identity = run(join(packagePath, "node.exe"), ["-p", "JSON.stringify({arch:process.arch,version:process.version})"], realEnv);
+      assert.equal(identity.status, 0, identity.stdout + identity.stderr);
+      assert.deepEqual(JSON.parse(identity.stdout), { arch: process.arch, version: process.version });
+      console.log(`Runtime evidence: packaged Node ${process.version} ${process.arch}`);
+      cpSync(join(packagePath, "node_modules"), join(source, "node_modules"), { recursive: true });
+      // Force Node for this source-entry check even when real Bun is also on PATH.
+      const sourcePath = realEnv.PATH;
+      realEnv.PATH = `${dirname(process.execPath)};${environment.PATH}`;
+      try { await launchCheck(runtime, true); }
+      finally { realEnv.PATH = sourcePath; }
+      console.log("PASS: real Node source launcher configured collision, health, chat, thinking and stop");
       const dist = join(source, ".dist");
       const preserved = [...manifest.files.map(entry => entry.path), "distribution.json", ".env"]
         .map(path => [path, createHash("sha256").update(readFileSync(join(dist, path))).digest("hex")]);

@@ -10,6 +10,25 @@ try {
         if (-not $workflow.Contains("actions/$action")) { throw "Missing verified Node24 action: $action" }
     }
     if ($workflow -match 'actions/[\w-]+@v4\b') { throw 'Obsolete Node20 action remains.' }
+    # Official Windows downloads: Node24 has x64, while maintained Node22 retains x86.
+    $packageJob = ($workflow -split '(?m)^  package:')[1] -split '(?m)^  release:' | Select-Object -First 1
+    $matrix = [regex]::Matches($packageJob, '(?m)^          - arch: ([^\r\n]+)\r?\n((?:^            \w+: [^\r\n]+\r?\n)+)')
+    if ($matrix.Count -ne 3) { throw 'Expected the three supported distribution targets.' }
+    foreach ($row in $matrix) {
+        $values = @{}
+        foreach ($field in [regex]::Matches($row.Groups[2].Value, '(?m)^            (\w+): ([^\r\n]+)')) {
+            $values[$field.Groups[1].Value] = $field.Groups[2].Value.Trim("'`"")
+        }
+        $expected = if ($values.nodeArch -eq 'x86') { '22' } elseif ($values.nodeArch -eq 'x64') { '24' } else { '' }
+        $selectedVersion = $values.nodeVersion
+        if (-not $selectedVersion) { $selectedVersion = [regex]::Match($packageJob, "node-version: '(\d+)'").Groups[1].Value }
+        if (-not $expected -or $selectedVersion -ne $expected -or
+            $row.Groups[1].Value -ne "win-$($values.nodeArch)" -or
+            ($values.runtime -eq 'bun' -and $values.nodeArch -ne 'x64')) {
+            throw "Unsupported Windows runtime download (Node $selectedVersion): $($row.Value.Trim())"
+        }
+    }
+    if ($packageJob -notmatch 'node-version: \$\{\{ matrix\.nodeVersion \}\}') { throw 'Package setup-node must use the compatible matrix version.' }
     $code = @'
 using System; using System.IO;
 class Stub {
@@ -43,7 +62,7 @@ class Stub {
         if ($case.calls -eq 2 -and $calls[1] -notmatch '^release\|create\|v1.0.1.7\|.*\|--verify-tag\|') { throw 'Missing tag verification.' }
         $count++
     }
-    Write-Host "PASS: maintained Node24 action versions and $count controlled main/PR/manual/tag/existing-release cases; no publication performed."
+    Write-Host "PASS: maintained Node24 actions, three compatible runtime targets and $count controlled main/PR/manual/tag/existing-release cases; no publication performed."
     exit 0
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
 finally { $env:PATH = $originalPath }

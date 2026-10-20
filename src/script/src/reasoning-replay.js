@@ -1,9 +1,13 @@
-import { reasoningIdentity } from "./reasoning-cache.js";
+import { createReasoningHistory } from "./reasoning-cache.js";
 
 // Native reasoning is authoritative. A cache lookup requires an explicit scope
-// and exact assistant identity. required may be a provider policy predicate.
+// and exact preceding history plus assistant identity. No bare-message fallback.
+// required may be a provider policy predicate.
 export function restoreReasoningHistory(messages, { scope, store, required = false } = {}) {
+  const history = createReasoningHistory();
   return messages.map((original, index) => {
+    const identity = history.identity(original);
+    history.append(original);
     const message = structuredClone(original);
     if (message.role !== "assistant") return message;
     if (typeof message.reasoning_content === "string") return message;
@@ -11,7 +15,7 @@ export function restoreReasoningHistory(messages, { scope, store, required = fal
       message.reasoning_content = message.thinking;
       return message;
     }
-    const text = store?.get(scope, reasoningIdentity(message));
+    const text = store?.get(scope, identity);
     if (typeof text === "string") message.reasoning_content = text;
     else if (typeof required === "function" ? required(message, index) : required) {
       throw Object.assign(new Error("Required assistant reasoning history is missing at message " + index +

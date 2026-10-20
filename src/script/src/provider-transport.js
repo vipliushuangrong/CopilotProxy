@@ -5,7 +5,7 @@ import { normalizeMessages } from "./message-pipeline.js";
 import { normalizeToolCall } from "./tool-extractor.js";
 import { compressToolDefinitions, validateCompressionLevel } from "./token-optimizer.js";
 import { restoreReasoningHistory } from "./reasoning-replay.js";
-import { _crossReqReasoningCache } from "./reasoning-cache.js";
+import { _crossReqReasoningCache, createReasoningHistory } from "./reasoning-cache.js";
 import { parseSSE, readUpstreamBytes, abortError } from "./sse-parser.js";
 
 const MAX_TIMER = 2147483647;
@@ -226,7 +226,7 @@ export function createProviderTransport({ config = startupConfig, fetchImpl = gl
         if (calls.size) message.tool_calls = [...calls.entries()].sort(([a], [b]) => a - b).map(([, call]) => returnedToolCall(call, request.tools));
       }
       if (signal.aborted) throw abortError(signal);
-      if (typeof message.reasoning_content === "string") reasoningStore.put(scope, message, message.reasoning_content);
+      if (typeof message.reasoning_content === "string") reasoningStore.put(scope, createReasoningHistory(body.messages).identity(message), message.reasoning_content);
       yield { type: "done", finishReason, ...(usage !== undefined ? { usage } : {}), message, ...(id !== undefined ? { id } : {}), ...(created !== undefined ? { created } : {}) };
     } catch (error) {
       if (signal.aborted) throw abortError(signal);

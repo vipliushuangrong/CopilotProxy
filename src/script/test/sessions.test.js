@@ -58,13 +58,46 @@ test('reasoning TTL, entry and UTF-8 byte bounds apply to all entries', () => {
 });
 test('required reasoning missing after restart errors; native reasoning wins over cache', () => {
   assert.equal(typeof replay.restoreReasoningHistory, 'function');
-  const store = cache.createReasoningStore(); store.put(scope, assistant, 'cached');
+  const store = cache.createReasoningStore(); store.put(scope, cache.createReasoningHistory().identity(assistant), 'cached');
   assert.equal(replay.restoreReasoningHistory([assistant], { scope, store, required: true })[0].reasoning_content, 'cached');
   assert.equal(replay.restoreReasoningHistory([{ ...assistant, reasoning_content: 'native' }], { scope, store, required: true })[0].reasoning_content, 'native');
   store.clear();
   assert.throws(() => replay.restoreReasoningHistory([assistant], { scope, store, required: true }), { code: 'missing_reasoning_history', status: 400 });
   assert.deepEqual(replay.restoreReasoningHistory([assistant], { store }), [assistant]);
   assert.throws(() => replay.restoreReasoningHistory([assistant], { store, required: true }), { code: 'missing_reasoning_history' });
+});
+
+test('reasoning recovery binds exact preceding history and never falls back to bare assistant entries', () => {
+  const store = cache.createReasoningStore();
+  const before = [{ role: 'system', content: 'system' }, { role: 'user', content: 'Q1' }];
+  const reply = { role: 'assistant', content: 'OK' };
+  store.put(scope, cache.createReasoningHistory(before).identity(reply), 'scoped reasoning');
+  store.put(scope, reply, 'bare entry must not restore');
+  const restored = replay.restoreReasoningHistory([...before, reply], { scope, store, required: true });
+  assert.equal(restored[2].reasoning_content, 'scoped reasoning');
+  for (const changed of [[], before.slice(1), [{ ...before[0], content: 'changed system' }, before[1]], [...before].reverse()]) {
+    assert.throws(() => replay.restoreReasoningHistory([...changed, reply], { scope, store, required: true }), { code: 'missing_reasoning_history' });
+  }
+});
+
+test('rolling reasoning identity excludes reasoning fields but preserves tool-result bytes and native argument strings', () => {
+  const prefix = [{ role: 'user', content: 'Q' }, { ...assistant, reasoning_content: 'reason A' }, { role: 'tool', tool_call_id: 'a', content: 'result', reasoning_content: 'tool extension' }];
+  const reply = { role: 'assistant', content: 'OK' };
+  const identity = cache.createReasoningHistory(prefix).identity(reply);
+  const stripped = structuredClone(prefix); delete stripped[1].reasoning_content;
+  assert.deepEqual(cache.createReasoningHistory(stripped).identity(reply), identity);
+  stripped[1].thinking = 'native alternate reasoning';
+  assert.deepEqual(cache.createReasoningHistory(stripped).identity(reply), identity);
+  stripped[2].reasoning_content = 'changed tool extension';
+  assert.notDeepEqual(cache.createReasoningHistory(stripped).identity(reply), identity);
+  stripped[2].reasoning_content = 'tool extension';
+  stripped[2].content = 'changed result';
+  assert.notDeepEqual(cache.createReasoningHistory(stripped).identity(reply), identity);
+  stripped[2].content = 'result'; stripped[1].tool_calls[0].function.arguments = '{ "path":"a" }';
+  assert.notDeepEqual(cache.createReasoningHistory(stripped).identity(reply), identity);
+  const incremental = cache.createReasoningHistory(); for (const message of prefix) incremental.append(message);
+  assert.deepEqual(incremental.identity(reply), identity);
+  assert.equal(identity.historyFingerprint.length, 64);
 });
 test('nullable reasoning is absent for required policy but preserved when optional', () => {
   const input = [{ role: 'assistant', content: 'Hello', reasoning_content: null }, { role: 'user', content: 'Continue' }];

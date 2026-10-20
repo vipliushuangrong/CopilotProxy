@@ -138,9 +138,10 @@ test("required reasoning fails before sending and exact explicit session scope a
   let sent = 0, captured;
   const h = await setup(async (u, init) => { sent++; captured = JSON.parse(init.body); return json({ role: "assistant", content: "answer", reasoning_content: "private" }); }, { reasoningStore: store });
   await collect(h.execute(request({ sessionId: "session-a", think: true })));
-  const next = request({ sessionId: "session-a", think: true, tools: [{ type: "function", function: { name: "tool", parameters: { type: "object" } } }], messages: [{ role: "assistant", content: "answer" }, { role: "user", content: "next" }] });
+  const next = request({ sessionId: "session-a", think: true, tools: [{ type: "function", function: { name: "tool", parameters: { type: "object" } } }], messages: [{ role: "user", content: "question" }, { role: "assistant", content: "answer" }, { role: "user", content: "next" }] });
   await collect(h.execute(next));
-  assert.equal(captured.messages[0].reasoning_content, "private");
+  assert.equal(captured.messages[1].reasoning_content, "private");
+  await assert.rejects(collect(h.execute({ ...next, messages: next.messages.slice(1) })), e => e.code === "missing_reasoning_history");
   for (const sessionId of [undefined, "session-b"]) await assert.rejects(collect(h.execute({ ...next, sessionId })), e => e.code === "missing_reasoning_history" && e.status === 400);
   h.config.deepseekApiKey = "changed-key";
   await assert.rejects(collect(h.execute(next)), e => e.code === "missing_reasoning_history");
@@ -230,4 +231,19 @@ test("HTTP provider errors redact decoded credential literals, including JSON es
   const secret = 'fixture"\\secret';
   const h = await setup(async () => Response.json({ error: { message: "Auth failed " + secret } }, { status: 401 }), { deepseekApiKey: secret });
   await assert.rejects(collect(h.execute(request())), e => e.status === 401 && !e.message.includes(secret) && !e.body.includes(secret));
+});
+
+test("identical assistant replies within one session restore reasoning from their own preceding history", async () => {
+  const sent = [];
+  const reasons = ["reason A", "reason B", "reason C"];
+  const h = await setup(async (url, init) => { sent.push(JSON.parse(init.body)); return json({ role: "assistant", content: "OK", reasoning_content: reasons.shift() }); });
+  const options = { sessionId: "same-session", think: true, tools: [{ type: "function", function: { name: "tool", parameters: { type: "object" } } }] };
+  const history = [{ role: "user", content: "Q1" }];
+  await collect(h.execute(request({ ...options, messages: history })));
+  history.push({ role: "assistant", content: "OK" }, { role: "user", content: "Q2" });
+  await collect(h.execute(request({ ...options, messages: history })));
+  history.push({ role: "assistant", content: "OK" }, { role: "user", content: "Q3" });
+  await collect(h.execute(request({ ...options, messages: history })));
+  assert.equal(sent[2].messages[1].reasoning_content, "reason A");
+  assert.equal(sent[2].messages[3].reasoning_content, "reason B");
 });

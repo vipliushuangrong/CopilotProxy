@@ -20,6 +20,23 @@ export function reasoningIdentity(message) {
   const { reasoning_content, thinking, ...identity } = message;
   return identity;
 }
+
+// Fixed-size rolling context: hash each exact message once rather than
+// repeatedly serializing the entire prefix for every assistant turn.
+export function createReasoningHistory(messages = []) {
+  let prefix = digest(["reasoning-history-v1"]);
+  function append(message) {
+    prefix = digest([prefix, message.role === "assistant" ? reasoningIdentity(message) : message]);
+  }
+  for (const message of messages) append(message);
+  return {
+    append,
+    identity(message) {
+      const assistant = reasoningIdentity(message);
+      return assistant ? { historyFingerprint: prefix, assistant } : undefined;
+    },
+  };
+}
 export function createReasoningStore({ ttlMs = 24 * 60 * 60 * 1000, maxEntries = _reasoningCacheMaxEntries,
   maxBytes = 16 * 1024 * 1024, now = Date.now } = {}) {
   for (const value of [ttlMs, maxEntries, maxBytes]) {
@@ -83,6 +100,7 @@ export function _startPrompt(messages) {
 export function createReasoningContext(messages, model, workspaceRoot, clientTag, provider, thinkingTag, deps = {}) {
   const scope = deps.scope ? { ...deps.scope, model } : undefined;
   const store = deps.store || _crossReqReasoningCache;
+  const history = createReasoningHistory(messages);
   const sessionId = scopeKey(scope) ? scope.sessionId : randomUUID();
   const sessionEntry = { id: sessionId, createdAt: new Date().toISOString(), clientTag, workspaceRoot };
   return {
@@ -90,11 +108,11 @@ export function createReasoningContext(messages, model, workspaceRoot, clientTag
     sessionPrefix: "[" + sessionId + "]", seslog() {},
     workspaceContinuity: null, wsKey: null, effectiveWorkspace: workspaceRoot,
     curStartPrompt: _startPrompt(messages), isContinuation: false, reset() {},
-    cache(message, mdl, text) { return store.put(scope ? { ...scope, model: mdl } : undefined, reasoningIdentity(message), text); },
+    cache(message, mdl, text) { return store.put(scope ? { ...scope, model: mdl } : undefined, history.identity(message), text); },
     get(message, mdl) {
       if (typeof message?.reasoning_content === "string") return message.reasoning_content;
       if (typeof message?.thinking === "string") return message.thinking;
-      return store.get(scope ? { ...scope, model: mdl } : undefined, reasoningIdentity(message));
+      return store.get(scope ? { ...scope, model: mdl } : undefined, history.identity(message));
     },
     crossCacheSize() { return store.size; },
   };

@@ -253,7 +253,7 @@ namespace Snet.CopilotProxy
         private IAsyncRelayCommand? p_ReBuild;
 
         /// <summary>
-        /// 重新构建：停止服务 → 删除 .dist → 重新构建
+        /// 重新构建：停止服务 → 暂存构建成功后替换产物
         /// </summary>
         public async Task ReBuildAsync()
         {
@@ -270,22 +270,7 @@ namespace Snet.CopilotProxy
                 await Task.Delay(500);
             }
 
-            // 2. 删除已有的构建产物
-            if (Directory.Exists(App.DistPath))
-            {
-                try
-                {
-                    Directory.Delete(App.DistPath, true);
-                    await ShowAsync(App.LanguageOperate.GetLanguageValue("Info_ReBuildDeleted"));
-                }
-                catch (Exception ex)
-                {
-                    await ShowAsync(string.Format(App.LanguageOperate.GetLanguageValue("Error_ReBuildDeleteFailed"), ex.Message));
-                    return;
-                }
-            }
-
-            // 3. 重新构建
+            // 2. 由构建脚本替换产物，保留配置与失败前的有效版本
             await BuildAsync();
         }
 

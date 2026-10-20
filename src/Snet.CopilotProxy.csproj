@@ -46,12 +46,22 @@
 		</EmbeddedResource>
 	</ItemGroup>
 
-	<!-- script: all files → output, preserves directory structure -->
+	<!-- Only source/build inputs and installed production dependencies ship. -->
 	<ItemGroup>
-		<Content Include="script\**\*">
+		<Compile Remove="script\**\*.cs" />
+		<Content Include="script\*.cmd;script\*.ps1;script\Launcher.cs;script\package.json;script\package-lock.json;script\.env.example;script\src\*.js;script\node_modules\hono\**\*;script\node_modules\@hono\node-server\**\*">
 			<CopyToOutputDirectory>Always</CopyToOutputDirectory>
-			<Link>script\%(RecursiveDir)%(Filename)%(Extension)</Link>
 		</Content>
 	</ItemGroup>
 
+	<Target Name="InjectScriptVersion" BeforeTargets="AssignTargetPaths">
+		<WriteLinesToFile File="$(IntermediateOutputPath)script.version" Lines="$(Version)" Overwrite="true" />
+		<ItemGroup>
+			<Content Include="$(IntermediateOutputPath)script.version">
+				<Link>script\.version</Link>
+				<CopyToOutputDirectory>Always</CopyToOutputDirectory>
+				<CopyToPublishDirectory>Always</CopyToPublishDirectory>
+			</Content>
+		</ItemGroup>
+	</Target>
 </Project>

@@ -1,123 +1,134 @@
-name: Release
+name: Validate and release
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches: [main]
+    tags: ['v*']
+  pull_request:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build:
+  validate:
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-dotnet@v6.0.0
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.3'
+      - name: Read authoritative version
+        id: version
+        shell: pwsh
+        run: |
+          [xml]$project = Get-Content src/Snet.CopilotProxy.csproj
+          $version = [string]$project.Project.PropertyGroup.Version
+          if ($version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { throw 'Invalid project Version' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Locked dependencies and JavaScript tests
+        working-directory: src/script
+        shell: pwsh
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm test
+          exit $LASTEXITCODE
+      - name: Controlled build, launch and release checks
+        shell: pwsh
+        run: |
+          powershell -NoProfile -File tests/scripts/Build-Smoke.ps1 -BunPath (Get-Command bun.exe).Source
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -File tests/scripts/Release-Smoke.ps1
+          exit $LASTEXITCODE
+      - name: Actual publish and archive secret exclusion
+        run: powershell -NoProfile -File tests/scripts/Validate-Package.ps1
+      - name: Desktop production-reference tests
+        run: dotnet test tests/Snet.CopilotProxy.Tests/Snet.CopilotProxy.Tests.csproj -m:1 -p:UseSharedCompilation=false
+
+  package:
+    needs: validate
     runs-on: windows-latest
     strategy:
       matrix:
-        arch: [win-x64, win-x86]
-
+        include:
+          - arch: win-x64
+            nodeArch: x64
+            runtime: node
+          - arch: win-x86
+            nodeArch: x86
+            runtime: node
+          - arch: win-x64
+            nodeArch: x64
+            runtime: bun
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Read version from .csproj
-        id: version
-        shell: pwsh
-        run: |
-          [xml]$csproj = Get-Content src/Snet.CopilotProxy.csproj
-          $ver = $csproj.Project.PropertyGroup.Version
-          if (-not $ver) { $ver = "1.0.0" }
-          echo "VERSION=$ver" >> $env:GITHUB_OUTPUT
-          Write-Host "Version: $ver"
-
-      - name: Setup .NET 10
-        uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-dotnet@v6.0.0
         with:
           dotnet-version: '10.0.x'
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7.1.0
         with:
-          node-version: '22'
-
-      - name: Restore WPF project
-        run: dotnet restore src/Snet.CopilotProxy.csproj -r ${{ matrix.arch }}
-
-      - name: Build WPF (${{ matrix.arch }})
-        run: |
-          dotnet publish src/Snet.CopilotProxy.csproj `
-            -c Release `
-            -r ${{ matrix.arch }} `
-            --self-contained false `
-            -p:Version=${{ steps.version.outputs.VERSION }} `
-            -o publish/${{ matrix.arch }}
-
-      - name: Install script dependencies
+          node-version: '24'
+          architecture: ${{ matrix.nodeArch }}
+          registry-url: https://registry.npmjs.org
+      - uses: oven-sh/setup-bun@v2
+        if: matrix.runtime == 'bun'
+        with:
+          bun-version: '1.4.3'
+      - name: Install production dependencies before publishing
         working-directory: src/script
-        run: npm install --production --no-bin-links
-
-      - name: Create ZIP (${{ matrix.arch }})
+        run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+      - name: Build runtime and desktop
         shell: pwsh
+        env:
+          BUILD_RUNTIME: ${{ matrix.runtime }}
+          BUILD_ARCH: ${{ matrix.arch }}
         run: |
-          Compress-Archive -Path publish/${{ matrix.arch }}/* -DestinationPath "publish/CopilotProxy-v${{ steps.version.outputs.VERSION }}-${{ matrix.arch }}.zip"
-
-      - name: Upload artifact (${{ matrix.arch }})
-        uses: actions/upload-artifact@v4
+          powershell -NoProfile -File src/script/Build.ps1 -Runtime $env:BUILD_RUNTIME
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet publish src/Snet.CopilotProxy.csproj -c Release -r $env:BUILD_ARCH --self-contained false -m:1 -p:UseSharedCompilation=false -o publish/app
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -File src/script/Package.ps1 -Destination "$PWD/publish/app/script/.dist"
+          exit $LASTEXITCODE
+      - name: Archive validated inputs
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          BUILD_RUNTIME: ${{ matrix.runtime }}
+          BUILD_ARCH: ${{ matrix.arch }}
+        run: |
+          Compress-Archive -Path publish/app/* -DestinationPath "publish/CopilotProxy-v$env:VERSION-$env:BUILD_ARCH-$env:BUILD_RUNTIME.zip"
+      - uses: actions/upload-artifact@v7.0.2
         with:
-          name: CopilotProxy-${{ matrix.arch }}
-          path: publish/CopilotProxy-v${{ steps.version.outputs.VERSION }}-${{ matrix.arch }}.zip
+          name: CopilotProxy-${{ matrix.arch }}-${{ matrix.runtime }}
+          path: publish/*.zip
 
   release:
-    needs: build
-    runs-on: ubuntu-latest
+    needs: [validate, package]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Read version
-        id: version
-        shell: bash
-        run: |
-          VER=$(grep -oP '<Version>\K[^<]+' src/Snet.CopilotProxy.csproj | head -1)
-          echo "VERSION=$VER" >> $GITHUB_OUTPUT
-
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.2
         with:
           pattern: CopilotProxy-*
           path: publish
           merge-multiple: true
-
-      - name: List artifacts
-        run: ls -la publish/
-
-      - name: Delete existing tag & release (workflow_dispatch only)
-        if: github.event_name == 'workflow_dispatch'
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          # 删除远程 tag
-          git push origin ":refs/tags/v${{ steps.version.outputs.VERSION }}" 2>/dev/null || echo "no remote tag to delete"
-          # 删除本地 tag（如果存在）
-          git tag -d "v${{ steps.version.outputs.VERSION }}" 2>/dev/null || echo "no local tag to delete"
-          # 删除已有的 GitHub Release
-          gh release delete "v${{ steps.version.outputs.VERSION }}" --yes 2>/dev/null || echo "no existing release to delete"
-          # 创建新 tag 并推送
-          git tag -a "v${{ steps.version.outputs.VERSION }}" -m "Release v${{ steps.version.outputs.VERSION }}"
-          git push origin "v${{ steps.version.outputs.VERSION }}"
+      - name: Create only a new matching version release
+        shell: pwsh
         env:
+          VERSION: ${{ needs.validate.outputs.version }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          name: "v${{ steps.version.outputs.VERSION }}"
-          tag_name: "v${{ steps.version.outputs.VERSION }}"
-          files: publish/*.zip
-          generate_release_notes: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ./.github/scripts/Publish-Release.ps1 -EventName $env:GITHUB_EVENT_NAME -Ref $env:GITHUB_REF -Version $env:VERSION -Repository $env:GITHUB_REPOSITORY -ArtifactDirectory "$PWD/publish"

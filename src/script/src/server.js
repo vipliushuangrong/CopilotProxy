@@ -1,7 +1,6 @@
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { once } from "node:events";
-import { serve } from "@hono/node-server";
 import { config } from "./polyfill.js";
 import { getRuntime } from "./config.js";
 import { modelRegistry } from "./model-registry.js";
@@ -11,6 +10,7 @@ import { shutdown as clearSessions } from "./session-tracker.js";
 import { setLanguage } from "./i18n.js";
 import { createApp } from "./app.js";
 import { reqLog, setPlainMode } from "./logger.js";
+import { handleServiceCommand } from "./win-service.js";
 
 // HTTP adapters provide trusted peer information and disconnect signals. Config
 // is the one captured startup snapshot; this module never reparses environment.
@@ -33,6 +33,7 @@ export async function startServer({ runtime = getRuntime(), serverConfig = confi
       maxRequestBodySize: serverConfig.maxRequestBodyBytes,
       fetch: (request, bunServer) => app.fetch(request, { peerAddress: bunServer.requestIP(request)?.address }) });
   } else {
+    const { serve } = await import("@hono/node-server");
     server = serve({ hostname: serverConfig.host, port: serverConfig.port, fetch: app.fetch });
     await once(server, "listening"); // EADDRINUSE rejects; never stop the owner.
   }
@@ -41,6 +42,8 @@ export async function startServer({ runtime = getRuntime(), serverConfig = confi
 }
 
 async function main() {
+  const command = await handleServiceCommand(process.argv.slice(2));
+  if (command.handled) { process.exitCode = command.exitCode; return; }
   setPlainMode(true);
   const running = await startServer();
   console.log(`[Snet] listening http://${config.host}:${running.port} (${getRuntime()})`);

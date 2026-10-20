@@ -6,7 +6,8 @@ import { _crossReqReasoningCache } from "./reasoning-cache.js";
 import { normalizeRequest, encodeEvents, cacheNativeReasoning, protocolError, errorBody } from "./protocol.js";
 import { supplementCapabilities } from "./capability-profiles.js";
 
-export const VERSION = "420.96.00";
+import { VERSION } from "./version.js";
+export { VERSION };
 const loopback = address => address === "::1" || address === "[::1]" || address === "localhost" || /^127\.\d+\.\d+\.\d+$/.test(address ?? "") || /^::ffff:127\.\d+\.\d+\.\d+$/.test(address ?? "");
 function management(c, lifecycle, mutate = false) {
   const peer = c.env?.incoming?.socket?.remoteAddress ?? c.env?.peerAddress ?? lifecycle.peerAddress?.(c.req.raw);

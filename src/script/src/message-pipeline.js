@@ -1,160 +1,94 @@
-// ── Message Pipeline ──
-// Message validation, orphan stripping, merging, and processing.
-// Extracted from server.js for maintainability.
-//
-// Fixes applied:
-//   - Universal orphan tool message detection (was LP-only)
-//   - tool_call_id validation in orphan checks
-//   - Fixed index tracking in second-pass filter
-//   - Relaxed break condition for tool message matching
+import { normalizeToolCall } from "./tool-extractor.js";
 
-import { log, debug } from "./logger.js";
-import "./polyfill.js";
+const roles = new Set(["system", "developer", "user", "assistant", "tool"]);
+function error(code, message) { return Object.assign(new Error(message), { code, status: 400 }); }
+const historyError = message => error("invalid_tool_history", message);
 
-// ── Helper ──
-export function _stripAllToolCalls(messages) {
-  if (!messages?.length) return messages || [];
-  return messages.map(m => {
-    if (m.role === "assistant" && m.tool_calls?.length) {
-      return { ...m, content: m.content || "", tool_calls: undefined };
+// Validate a complete request history in one pass. No orphan repair or removal.
+export function normalizeMessages(messages, { protocol = "openai", tools, sessionId } = {}) {
+  if (!Array.isArray(messages)) throw error("invalid_messages", "Messages must be an array");
+  if (!["openai", "ollama"].includes(protocol)) throw error("invalid_protocol", "Unknown message protocol");
+  const result = structuredClone(messages);
+  const reserved = new Set(messages.flatMap(m => (Array.isArray(m?.tool_calls) ? m.tool_calls : []).map(c => c?.id).filter(Boolean)));
+  const used = new Set();
+  let pending = [];
+  for (let i = 0; i < result.length; i++) {
+    const message = result[i];
+    if (!message || !roles.has(message.role) ||
+        (message.content != null && typeof message.content !== "string" && !Array.isArray(message.content))) {
+      throw error("invalid_messages", "Invalid message role or content at index " + i);
     }
-    return m;
-  });
+    if (Array.isArray(message.content) && message.content.some(part =>
+      !part || typeof part !== "object" || Array.isArray(part) || typeof part.type !== "string" || !part.type)) {
+      throw error("invalid_messages", "Content parts require an object with a type at index " + i);
+    }
+    for (const field of ["reasoning_content", "thinking"]) {
+      if (message[field] !== undefined && typeof message[field] !== "string") throw error("invalid_messages", field + " must be a string");
+    }
+    if (protocol === "ollama" && message.thinking !== undefined) {
+      if (message.reasoning_content !== undefined && message.reasoning_content !== message.thinking) {
+        throw error("invalid_messages", "Conflicting native reasoning fields");
+      }
+      message.reasoning_content = message.thinking;
+      delete message.thinking;
+    }
+    if (pending.length && message.role !== "tool") throw historyError("Tool calls must be answered before another conversation turn");
+    if (message.role === "tool") {
+      let matches = pending;
+      if (message.tool_call_id !== undefined) {
+        if (typeof message.tool_call_id !== "string" || !message.tool_call_id) throw historyError("Tool result ID must be nonempty");
+        matches = pending.filter(c => c.id === message.tool_call_id);
+      } else {
+        if (protocol !== "ollama") throw historyError("Tool result requires tool_call_id");
+        if (message.tool_name !== undefined) {
+          if (typeof message.tool_name !== "string" || !message.tool_name) throw historyError("Invalid native tool name");
+          matches = pending.filter(c => c.function?.name === message.tool_name || c.custom?.name === message.tool_name);
+        }
+      }
+      if (matches.length > 1) throw error("ambiguous_tool_result", "Tool result cannot identify one parallel call; supply tool_call_id");
+      if (matches.length !== 1) throw historyError("Tool result has no matching outstanding call");
+      const matched = matches[0];
+      if (message.tool_name && message.tool_name !== (matched.function?.name || matched.custom?.name)) throw historyError("Tool result name conflicts with ID");
+      message.tool_call_id = matched.id;
+      if (protocol === "ollama") delete message.tool_name;
+      pending = pending.filter(c => c !== matched);
+    }
+    if (message.tool_calls !== undefined) {
+      if (message.role !== "assistant" || !Array.isArray(message.tool_calls)) throw error("invalid_messages", "Only assistant messages may contain an array of tool calls");
+      // Historical calls may use tools no longer present in the current request.
+      message.tool_calls = message.tool_calls.map((call, index) => {
+        const normalized = normalizeToolCall(call);
+        if (normalized.id === undefined) {
+          if (protocol !== "ollama") throw historyError("Assistant tool call requires an ID");
+          let id = "ollama_" + i + "_" + index;
+          while (reserved.has(id) || used.has(id)) id += "_";
+          normalized.id = id;
+        }
+        if (used.has(normalized.id)) throw historyError("Duplicate tool call ID");
+        used.add(normalized.id);
+        return normalized;
+      });
+      pending = [...message.tool_calls];
+    }
+  }
+  if (pending.length) throw historyError("History ends with unanswered tool calls");
+  return result;
 }
 
-// ── Tool names extraction ──
+// Legacy caller names remain validation-only until unified chat migration.
+export function _stripAllToolCalls(messages) { return normalizeMessages(messages); }
+export function _stripOrphanedToolCalls(messages) { return { messages: normalizeMessages(messages), stripped: 0 }; }
 export function _toolNames(messages) {
-  const names = [];
-  for (const m of messages || []) {
-    if (m.role === "assistant" && m.tool_calls?.length) {
-      for (const tc of m.tool_calls) {
-        const n = tc?.function?.name || tc?.name;
-        if (n && !names.includes(n)) names.push(String(n));
-      }
-    }
-  }
-  return names.join(", ") || "(none)";
+  return [...new Set((messages || []).flatMap(m => (m.tool_calls || []).map(c => c.function?.name || c.custom?.name)).filter(Boolean))].join(", ") || "(none)";
 }
-
-// ── Strip orphaned tool_calls and tool messages ──
-// Prevents DeepSeek/MiMo validation errors in both directions.
-// FIXED: Uses explicit index tracking instead of result.indexOf(m)
-// FIXED: Relaxed break condition for tool message matching
-function _findMatchingAssistant(messages, idx) {
-  for (let j = idx - 1; j >= 0; j--) {
-    const prev = messages[j];
-    if (prev.role === "assistant" && prev.tool_calls?.length) {
-      if (prev.tool_calls.some(tc => tc.id === messages[idx].tool_call_id)) {
-        return true;
-      }
-      return false;
-    }
-    if (prev.role === "user" || prev.role === "system") break;
+export function checkOrphanToolMessage(messages, message) {
+  // A prefix may still have other outstanding parallel results.
+  let index = messages.length - 1;
+  while (index >= 0 && messages[index].role === "tool") index--;
+  const calls = messages[index]?.role === "assistant" ? messages[index].tool_calls || [] : [];
+  if (!message.tool_call_id || !calls.some(c => c.id === message.tool_call_id) ||
+      messages.slice(index + 1).some(m => m.tool_call_id === message.tool_call_id)) {
+    throw historyError("Tool result requires one matching outstanding call");
   }
-  return false;
-}
-
-function _stripOrphanedAssistantToolCalls(messages) {
-  let stripped = 0;
-  const result = messages.map(m => {
-    if (m.role !== "assistant" || !m.tool_calls?.length) return m;
-
-    const callIds = m.tool_calls.map(tc => tc.id);
-    const matched = new Set();
-    const asstIdx = messages.indexOf(m);
-    for (let j = asstIdx + 1; j < messages.length; j++) {
-      const t = messages[j];
-      if (t.role === "tool" && t.tool_call_id && callIds.some(cid => cid === t.tool_call_id)) {
-        matched.add(t.tool_call_id);
-      }
-    }
-
-    if (matched.size === 0) {
-      stripped++;
-      const { tool_calls, ...rest } = m;
-      return { ...rest, content: m.content || "" };
-    } else if (matched.size < callIds.length) {
-      stripped++;
-      const names = m.tool_calls.filter(tc => !matched.has(tc.id)).map(tc => tc.function?.name || "?");
-      log(`  [tool] stripping ${callIds.length - matched.size} orphaned tool calls: ${names.join(", ")}`);
-      return { ...m, tool_calls: m.tool_calls.filter(tc => matched.has(tc.id)) };
-    }
-
-    return m;
-  });
-  return { result, stripped };
-}
-
-function _stripOrphanedToolMessages(result) {
-  const before = result.length;
-  const filtered = [];
-  let stripped = 0;
-  for (let idx = 0; idx < result.length; idx++) {
-    const m = result[idx];
-    if (m.role !== "tool") {
-      filtered.push(m);
-      continue;
-    }
-    if (_findMatchingAssistant(result, idx)) {
-      filtered.push(m);
-    } else {
-      stripped++;
-    }
-  }
-  const orphanedTools = before - filtered.length;
-  if (orphanedTools) debug(`  [tool] stripped ${orphanedTools} orphaned tool message${orphanedTools !== 1 ? "s" : ""}`);
-  return { result: filtered, stripped };
-}
-
-export function _stripOrphanedToolCalls(messages) {
-  if (!messages?.length) return { messages, stripped: 0 };
-  let stripped = 0;
-
-  // First pass: strip orphaned assistant tool calls
-  const firstPass = _stripOrphanedAssistantToolCalls(messages);
-  let result = firstPass.result;
-  stripped += firstPass.stripped;
-
-  // Second pass: strip orphaned tool messages
-  const secondPass = _stripOrphanedToolMessages(result);
-  result = secondPass.result;
-  stripped += secondPass.stripped;
-
-  if (stripped) debug(`  [tool] stripped orphaned tool calls/messages from ${stripped} total`);
-  return { messages: result, stripped };
-}
-
-// ── Universal orphan tool message check ──
-// Previously LP-only; now applies to ALL clients.
-// Also validates tool_call_id matches preceding assistant's tool_calls.
-export function checkOrphanToolMessage(userMsgs, m, clientTag) {
-  if (userMsgs.length === 0) {
-    log(`  [${clientTag || "?"}] dropping orphan tool message (no preceding messages)`);
-    return { drop: true, reason: "no_preceding_messages" };
-  }
-
-  // Walk back to find the most recent assistant with tool_calls
-  // (tool messages can be consecutive: assistant→tool→tool→…)
-  let lastAssistant = null;
-  for (let i = userMsgs.length - 1; i >= 0; i--) {
-    const prev = userMsgs[i];
-    if (prev.role === "assistant" && prev.tool_calls?.length) {
-      lastAssistant = prev;
-      break;
-    }
-    if (prev.role === "user" || prev.role === "system") break;
-  }
-
-  if (!lastAssistant) {
-    return { drop: true, reason: "no_preceding_tool_calls" };
-  }
-
-  // Validate the tool_call_id actually matches
-  const prevToolCallIds = new Set(lastAssistant.tool_calls.map(tc => tc.id));
-  if (m.tool_call_id && !prevToolCallIds.has(m.tool_call_id)) {
-    return { drop: true, reason: "tool_call_id_mismatch" };
-  }
-
   return { drop: false };
 }
-

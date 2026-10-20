@@ -3,8 +3,9 @@ import { t } from "./i18n.js";
 import { ModelConcurrencyManager } from "./concurrency.js";
 import { compressToolDefinitions } from "./token-optimizer.js";
 import { normalizeToolType } from "./tool-schemas.js";
-import { getDeepSeekModels, isDeepSeekAvailable, getDeepSeekApiKey, clearDeepSeekCache } from "./deepseek-client.js";
-import { getMiMoModels, isMiMoAvailable, getMiMoApiKey, clearMiMoCache } from "./mimo-client.js";
+import { getDeepSeekApiKey } from "./deepseek-client.js";
+import { getMiMoApiKey } from "./mimo-client.js";
+import { modelRegistry } from "./model-registry.js";
 import { log, error, reqLog, debug } from "./logger.js";
 
 // ═══════════════════════════════════════════════════════════════
@@ -109,20 +110,6 @@ export async function fetchWithAgent(url, init = {}) {
 const SEP_DEEPSEEK = "(deepseek)";
 const SEP_MIMO = "(mimo)";
 
-function sepModel(id, label) {
-  const now = new Date().toISOString().replace(/\s+/g, " ");
-  return {
-    name: label,
-    model: `${id}:latest`,
-    modified_at: now,
-    size: 0, digest: id,
-    details: { parent_model: "", format: "", family: "", families: null, parameter_size: "", quantization_level: "" },
-    capabilities: {},
-    supports_tools: false,
-    supports_function_calling: false,
-  };
-}
-
 export function isSeparator(id) {
   const clean = (id || "").split(":")[0].trim().toLowerCase();
   return clean === SEP_DEEPSEEK || clean === SEP_MIMO || clean === "== deepseek ==" || clean === "== mimo ==";
@@ -178,279 +165,37 @@ const config = {
 };
 
 // ── 模型列表 ──
-let _models = null;
-let _modelMap = {};
-let _nameToId = {};
-let _mdCache = null;
-let _mdCachePromise = null;
-let _diskCachePath = null;
-let _fs = null;
-let _crypto = null;
-
-async function _loadFs() { if (!_fs) _fs = await import("node:fs"); return _fs; }
-async function _loadCrypto() { if (!_crypto) _crypto = await import("node:crypto"); return _crypto; }
-
-function cacheDir() {
-  const base = Bun.env.OPENCODE_CACHE_DIR || (typeof process !== 'undefined' ? process.cwd() : ".");
-  const dir = `${base}/.cache`;
-  try { if (_fs) _fs.mkdirSync(dir, { recursive: true }); } catch (e) { debug(`[cache] mkdirSync failed: ${e.message?.slice(0, 80)}`); }
-  return dir;
-}
-
-function getDiskPath() {
-  if (_diskCachePath) return _diskCachePath;
-  _diskCachePath = `${cacheDir()}/models.json`;
-  return _diskCachePath;
-}
-
-function keyHash() {
-  const keys = [Bun.env.DEEPSEEK_API_KEY, Bun.env.MIMO_API_KEY].filter(Boolean);
-  if (!keys.length) return "no-key";
-  const combined = keys.sort().join("");
-  if (_crypto) return _crypto.createHash("sha256").update(combined).digest("hex");
-  let h = 0;
-  for (let i = 0; i < combined.length; i++) { h = ((h << 5) - h + combined.charCodeAt(i)) | 0; }
-  return (h >>> 0).toString(36);
-}
-
-function getKeyHashPath() { return `${cacheDir()}/keyhash.json`; }
-
-function loadKeyHashFromDisk() {
-  try { if (_fs) return JSON.parse(_fs.readFileSync(getKeyHashPath(), "utf8")).h || null; } catch (e) { debug(`[cache] keyHash read failed: ${e.message?.slice(0, 80)}`); }
-  return null;
-}
-
-function saveKeyHashToDisk(h) {
-  if (!_fs) return;
-  try {
-    const prev = loadKeyHashFromDisk();
-    if (prev === h) return;
-    _fs.writeFileSync(getKeyHashPath(), JSON.stringify({ h }));
-  } catch (e) { debug(`[cache] op failed: ${e.message?.slice(0, 80)}`); }
-}
-
-let _lastKeyHash = null;
-async function checkKeyChanged() {
-  await _loadCrypto();
-  const h = keyHash();
-  if (!_lastKeyHash) _lastKeyHash = loadKeyHashFromDisk();
-  if (_lastKeyHash !== null && _lastKeyHash !== h) {
-    _lastKeyHash = h;
-    saveKeyHashToDisk(h);
-    return true;
-  }
-  _lastKeyHash = h;
-  return false;
-}
-
-function loadModelsFromDisk() {
-  try {
-    if (!_fs || !_fs.existsSync(getDiskPath())) return false;
-    const data = JSON.parse(_fs.readFileSync(getDiskPath(), "utf8"));
-    if (data._models?.length) {
-      const cachedHasDS = data._models.some(m => (m.model || "").replace(":latest", "").startsWith(SEP_DEEPSEEK));
-      if (isDeepSeekAvailable() !== cachedHasDS) return false;
-      const cachedHasMiMo = data._models.some(m => (m.model || "").replace(":latest", "").startsWith(SEP_MIMO));
-      if (isMiMoAvailable() !== cachedHasMiMo) return false;
-      _models = data._models;
-      _modelMap = data._modelMap || {};
-      _nameToId = data._nameToId || {};
-      return true;
-    }
-  } catch (e) { debug(`[cache] op failed: ${e.message?.slice(0, 80)}`); }
-  return false;
-}
-
-async function saveModelsToDisk() {
-  try {
-    await _loadFs(); await _loadCrypto();
-    if (!_models?.length) return;
-    _fs.writeFileSync(getDiskPath(), JSON.stringify({ _models, _modelMap, _nameToId }));
-  } catch (e) { debug(`[cache] op failed: ${e.message?.slice(0, 80)}`); }
-}
-
-async function fetchModelsDev() {
-  if (_mdCache) return _mdCache;
-  if (!_mdCachePromise) _mdCachePromise = (async () => {
-    try {
-      const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 5000);
-      const resp = await fetch("https://models.dev/api.json", { signal: ctrl.signal });
-      clearTimeout(t);
-      if (!resp.ok) { _mdCache = {}; return _mdCache; }
-      _mdCache = await resp.json();
-      return _mdCache;
-    } catch { _mdCache = {}; return _mdCache; }
-  })();
-  return _mdCachePromise;
-}
-
-function fmtParamSize(val) {
-  if (!val) return "";
-  const s = String(val).trim();
-  if (/[MBK]/.test(s.toUpperCase())) return s;
-  const n = parseFloat(s);
-  if (isNaN(n)) return "";
-  if (n >= 1e9) return `${(n / 1e9).toFixed(n >= 1e10 ? 0 : 1)}B`;
-  if (n >= 1e6) return `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M`;
-  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
-  return s;
-}
-
-function inferFamily(modelId) {
-  const c = (modelId || "").replace(/\s+/g, " ");
-  if (/\bdeepseek/i.test(c)) return "DeepSeek";
-  if (/\bmimo/i.test(c)) return "MiMo";
-  return c;
-}
-
-function inferParameterSize(modelId) { const m = (modelId || "").match(/(\d+(?:\.\d+)?)\s*([bBmMkK])/); return m ? fmtParamSize(m[1] + m[2].toUpperCase()) : ""; }
-function inferQuantization(modelId) { const m = (modelId || "").match(/(Q\d+[_.]\w+|F\d+|BF\d+|INT\d+|IQ\d+[\w_]*)/i); return m ? m[0] : "F16"; }
-
-async function fetchModels() {
-  const start = Date.now();
-  await fetchModelsDev();
-  const now = new Date().toISOString().replace(/\s+/g, " ");
-  const models = [];
-
-  let dsCount = 0;
-  if (isDeepSeekAvailable()) {
-    const dsModels = await getDeepSeekModels();
-    for (const m of dsModels) {
-      models.push({
-        name: m.name, model: `${m.id}:latest`, modified_at: now, size: 0, digest: m.id,
-        maxParams: m.context_length || 0,
-        details: { parent_model: "", format: "gguf", family: m.family, families: [m.family], parameter_size: `${(m.context_length / 1000).toFixed(0)}K` || "", quantization_level: "F16", tools: true, vision: false, supports_tools: true, supports_function_calling: true, supports_vision: false },
-        capabilities: { tools: true, vision: false, function_calling: true, tool_calling: true },
-        supports_tools: true, supports_function_calling: true,
-      });
-      _modelMap[m.id.toLowerCase()] = { id: m.id, name: m.name, tools: true, vision: false, _ds: true, _apiModel: m._apiModel };
-      _nameToId[m.name.toLowerCase()] = m.id;
-      dsCount++;
-    }
-    if (dsCount) models.unshift(sepModel(SEP_DEEPSEEK, `DeepSeek (${dsCount})`));
-  }
-
-  let mimoCount = 0;
-  if (isMiMoAvailable()) {
-    const mimoModels = await getMiMoModels();
-    for (const m of mimoModels) {
-      models.push({
-        name: m.name, model: `${m.id}:latest`, modified_at: now, size: 0, digest: m.id,
-        maxParams: m.context_length || 0,
-        details: { parent_model: "", format: "gguf", family: m.family, families: [m.family], parameter_size: `${(m.context_length / 1000).toFixed(0)}K` || "", quantization_level: "F16", tools: true, vision: false, supports_tools: true, supports_function_calling: true, supports_vision: false },
-        capabilities: { tools: true, vision: false, function_calling: true, tool_calling: true },
-        supports_tools: true, supports_function_calling: true,
-      });
-      _modelMap[m.id.toLowerCase()] = { id: m.id, name: m.name, tools: true, vision: false, _mimo: true, _apiModel: m._apiModel };
-      _nameToId[m.name.toLowerCase()] = m.id;
-      mimoCount++;
-    }
-    if (mimoCount) models.splice(models.length - mimoCount, 0, sepModel(SEP_MIMO, `MiMo (${mimoCount})`));
-  }
-
-  _models = models;
-  const elapsed = Date.now() - start;
-  log(`[model] Refreshed (${elapsed}ms)`);
-  return _models;
-}
-
-let _fetchGate = Promise.resolve();
+// All compatibility exports share the official startup registry.
+let _bgFetch = null;
 
 export async function initModels() {
-  await _loadFs(); await _loadCrypto();
-  await checkKeyChanged();
-  if (loadModelsFromDisk()) {
-    log("[model] Processing...");
-  } else {
-    log("[model] Processing...");
-    await fetchModels();
-    await saveModelsToDisk();
-    saveKeyHashToDisk(keyHash());
-  }
-  _bgFetch = fetchModels().then(() => saveModelsToDisk()).catch(() => {});
-  return _models;
+  _bgFetch = modelRegistry.list();
+  return _bgFetch;
 }
 
-let _bgFetch = null;
 export function bgFetchDone() { return _bgFetch; }
+export function getModels() { return modelRegistry.list(); }
+export function refreshModels() { return modelRegistry.refresh(); }
+export function resolveModel(id) { return modelRegistry.resolve(id); }
+export function isKnownModel(id) { return modelRegistry.resolve(id) !== null; }
+export function isDeepSeekModel(id) { return modelRegistry.resolve(id)?.provider === "deepseek"; }
+export function isMiMoModel(id) { return modelRegistry.resolve(id)?.provider === "mimo"; }
 
-export async function getModels() {
-  if (_models) return [..._models];
-  return fetchModels();
-}
-
-export async function refreshModels() {
-  log("[model] Processing...");
-  const start = Date.now();
-  await checkKeyChanged();
-  clearDeepSeekCache();
-  clearMiMoCache();
-  await fetchModels();
-  await saveModelsToDisk();
-  saveKeyHashToDisk(keyHash());
-  log(`[model] Refreshed (${Date.now() - start}ms)`);
-}
-
-export function resolveModel(name) {
-  const p = parseThinkingMode(name);
-  const raw = p.model.replace(/\s+/g, " ");
-  let clean = raw.split(":")[0].trim().toLowerCase().replace(/\s+/g, " ");
-  const fullClean = raw.replace(/\s+/g, " ");
-  if (isSeparator(clean)) return { id: clean, name: clean, tools: false, vision: false, separator: true };
-  if (_modelMap[clean]) return _modelMap[clean];
-  if (_nameToId[fullClean]) { const nmId = _nameToId[fullClean]; if (_modelMap[nmId.toLowerCase()]) return _modelMap[nmId.toLowerCase()]; }
-  const nmId = _nameToId[clean];
-  if (nmId && _modelMap[nmId.toLowerCase()]) return _modelMap[nmId.toLowerCase()];
-  return { id: clean, name: clean, tools: true, vision: false, unverified: true };
-}
-
-export function isKnownModel(id) {
-  if (!id) return false;
-  const p = parseThinkingMode(id);
-  const raw = p.model.replace(/\s+/g, " ");
-  let clean = raw.split(":")[0].trim().toLowerCase().replace(/\s+/g, " ");
-  const fullClean = raw.replace(/\s+/g, " ");
-  if (isSeparator(clean)) return true;
-  if (_modelMap[clean] || _nameToId[clean] || _nameToId[fullClean]) return true;
-  return false;
-}
-
-export function isDeepSeekModel(id) {
-  if (!id) return false;
-  const clean = id.split(":")[0].trim().toLowerCase();
-  const normalized = clean.replace(/^ds\//, "");
-  return _modelMap[clean]?._ds === true || _modelMap[`ds/${normalized}`]?._ds === true || /^(deepseek-v4-|deepseek-|ds\/deepseek-)/i.test(clean);
-}
-
-export function isMiMoModel(id) {
-  if (!id) return false;
-  const clean = id.split(":")[0].trim().toLowerCase();
-  return _modelMap[clean]?._mimo === true || /^mimo\//i.test(clean);
-}
-
-// ── 推理模式 ──
-export function resolveModelMetadata(modelId) {
-  const clean = (modelId || "").replace(/\s+/g, " ");
-  const allModels = { ...((_mdCache && _mdCache["opencode-go"]?.models) || {}), ...((_mdCache && _mdCache["opencode"]?.models) || {}) };
-  const mdModel = allModels[clean];
+export function resolveModelMetadata(id) {
+  const descriptor = modelRegistry.resolve(id);
   return {
-    context_length: mdModel?.limit?.context || (isDeepSeekModel(modelId) || isMiMoModel(modelId) ? 1048576 : config.defaultContextLength),
-    capabilities: isMiMoModel(modelId) ? ["chat", "completion", "tools", "agent"] : ["chat", "completion", "tools", "agent"],
-    family: mdModel?.name || inferFamily(clean),
-    parameter_size: fmtParamSize(mdModel?.parameter_size || mdModel?.parameter_count || inferParameterSize(clean)) || "",
-    quantization_level: inferQuantization(clean),
+    descriptor,
+    context_length: descriptor?.contextLength ?? null,
+    max_output_tokens: descriptor?.maxOutputTokens ?? null,
+    capabilities: descriptor ? Object.entries(descriptor.capabilities).filter(([, supported]) => supported === true).map(([name]) => name) : [],
+    family: descriptor?.name ?? "",
+    parameter_size: "", quantization_level: "",
     size: 0, size_vram: 0,
   };
 }
 
-// ── 模型请求默认值 ──
-
-// Thinking modes are resolved at runtime from the model metadata (models.dev API).
-// This stub exists for API compatibility; actual mode detection happens in parseThinkingMode().
-// TODO: Populate from mdCache when models.dev provides thinking_mode data per model.
-export function getThinkingModes(modelId) {
-  return [];
+export function getThinkingModes(id) {
+  return modelRegistry.resolve(id)?.thinking.values ?? [];
 }
 
 export function parseThinkingMode(modelName) {

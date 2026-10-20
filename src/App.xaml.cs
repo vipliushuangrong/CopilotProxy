@@ -44,10 +44,8 @@ namespace Snet.CopilotProxy
         /// <summary>
         /// 启动入口路径，优先使用构建产物 service.exe，否则回退到 start.cmd
         /// </summary>
-        public static string StartPath =>
-            File.Exists(Path.Combine(DistPath, "service.exe"))
-                ? Path.Combine(DistPath, "service.exe")
-                : Path.Combine(ScriptPath, "start.cmd");
+        public static readonly DesktopRuntimeController Runtime = new(ScriptPath);
+        public static string StartPath => Runtime.StartPath;
 
         /// <summary>
         /// MaterialDesign 弹窗的 DialogHost 标识符

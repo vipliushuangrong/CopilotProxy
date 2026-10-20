@@ -26,6 +26,7 @@ namespace Snet.CopilotProxy
         #region 构造函数与初始化
 
         private readonly Task _initTask;
+        private readonly DesktopRuntimeController _runtime = App.Runtime;
 
         public MainWindowModel()
         {
@@ -214,17 +215,10 @@ namespace Snet.CopilotProxy
             {
                 await ShowAsync(App.LanguageOperate.GetLanguageValue("Info_BuildStarting"));
                 await ShowAsync($"[ Console ] {App.BuildPath}");
-                var currentEnv = EnvHandle.Load();
-                EnvHandle.Save(currentEnv);
-                _buildTask = CmdHandle.RunAsync(App.BuildPath, QueueOutput, cts.Token);
+                _buildTask = _runtime.BuildAsync(QueueOutput, cts.Token);
                 var exitCode = await _buildTask;
                 if (!cts.IsCancellationRequested)
                     await ShowAsync(exitCode == 0 ? App.LanguageOperate.GetLanguageValue("Info_BuildCompleted") : string.Format(App.LanguageOperate.GetLanguageValue("Error_BuildFailed"), exitCode));
-                if (exitCode == 0 && !cts.IsCancellationRequested && Directory.Exists(App.DistPath))
-                {
-                    EnvHandle.SaveTo(currentEnv, Path.Combine(App.DistPath, ".env"));
-                    await ShowAsync(App.LanguageOperate.GetLanguageValue("Info_ConfigSynced"));
-                }
             }
             catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
             catch (Exception ex) { await ShowAsync($"[Error] {ex.Message}"); }
@@ -283,17 +277,13 @@ namespace Snet.CopilotProxy
 
         public async Task SettingsAsync()
         {
-            var config = EnvHandle.Load();
+            var config = _runtime.LoadConfiguration();
             App.Param.SetBasics(config);
             if ((await DialogHost.Show(App.Param, App.DialogHostTag)).ToBool())
             {
                 var newModel = App.Param.GetBasics().GetSource<EnvConfigModel>();
 
-                var scriptEnv = Path.Combine(App.ScriptPath, ".env");
-                var distEnv = Path.Combine(App.DistPath, ".env");
-                EnvHandle.SaveTo(newModel, scriptEnv);
-                if (Directory.Exists(App.DistPath))
-                    EnvHandle.SaveTo(newModel, distEnv);
+                _runtime.SaveConfiguration(newModel);
                 await ShowAsync(App.LanguageOperate.GetLanguageValue("Info_ConfigSaved"));
 
                 if (StopIsEnabled)
@@ -320,8 +310,8 @@ namespace Snet.CopilotProxy
                 return;
             }
 
-            var path = App.StartPath;
-            var config = EnvHandle.LoadFrom(Path.Combine(Path.GetDirectoryName(path)!, ".env"));
+            var path = _runtime.StartPath;
+            var config = EnvHandle.LoadFrom(_runtime.ConfigPath);
             var host = config.ServerHost is "0.0.0.0" or "::" ? "127.0.0.1" : config.ServerHost;
             var service = new OwnedProxyProcess(new UriBuilder("http", host, config.ServerPort).Uri);
             _service = service;

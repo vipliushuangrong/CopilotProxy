@@ -13,11 +13,8 @@ public static class EnvHandle
 
     #region 加载配置
 
-    /// <summary>
-    /// 从 script/.env 文件反序列化为 EnvConfigModel 对象
-    /// 始终读取 script/.env（与 Save 保持一致），文件不存在时返回默认值模型
-    /// </summary>
-    public static EnvConfigModel Load() => LoadFrom(Path.Combine(AppContext.BaseDirectory, "script", ".env"));
+    /// <summary>Load the configuration beside the selected runtime entry, as used by startup and settings.</summary>
+    public static EnvConfigModel Load() => App.Runtime.LoadConfiguration();
 
     public static EnvConfigModel LoadFrom(string path)
     {
@@ -82,10 +79,8 @@ public static class EnvHandle
 
     #region 保存配置
 
-    /// <summary>
-    /// 将 EnvConfigModel 序列化并写入 script/.env（始终保存到源文件路径）
-    /// </summary>
-    public static void Save(EnvConfigModel model) => SaveTo(model, Path.Combine(AppContext.BaseDirectory, "script", ".env"));
+    /// <summary>Save configuration to the same selected-runtime path used by Load and startup.</summary>
+    public static void Save(EnvConfigModel model) => App.Runtime.SaveConfiguration(model);
 
     /// <summary>
     /// 将 EnvConfigModel 序列化并写入指定路径，目录不存在时自动创建
@@ -170,13 +165,10 @@ public static class EnvHandle
 
     #region 路径解析
 
-    /// <summary>
-    /// 获取服务端口读取优先查找的 .env 路径（不影响 Load/Save 的主路径）
-    /// 使用实际启动入口旁的 .env；未完成的 .dist 目录不改变启动配置
-    /// </summary>
+    /// <summary>Configuration authority follows the actual entry; an incomplete .dist does not select it.</summary>
     public static string GetEnvPath()
     {
-        return Path.Combine(Path.GetDirectoryName(App.StartPath)!, ".env");
+        return App.Runtime.ConfigPath;
     }
 
     #endregion

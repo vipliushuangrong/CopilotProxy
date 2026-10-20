@@ -96,7 +96,13 @@ function retryDelay(response, attempt, config) {
  */
 export function createProviderTransport({ config = startupConfig, fetchImpl = globalThis.fetch,
   manager = ModelConcurrencyManager.getInstance(), reasoningStore = _crossReqReasoningCache } = {}) {
-  return async function* executeChat(request, { signal: externalSignal } = {}) {
+  return (request, options = {}) => {
+    const controller = new AbortController();
+    // Response lifecycle must observe the same total deadline under backpressure.
+    return Object.assign(executeChat(request, { ...options, controller }), { signal: controller.signal });
+  };
+
+  async function* executeChat(request, { signal: externalSignal, controller }) {
     const model = request?.model;
     if (!model || typeof model.apiModel !== "string" || !model.apiModel || !["deepseek", "mimo"].includes(model.provider)) throw invalid("invalid_model", "A resolved model descriptor is required");
     const parameters = request.parameters ?? {};
@@ -126,7 +132,6 @@ export function createProviderTransport({ config = startupConfig, fetchImpl = gl
     if (body.temperature === undefined && config.defaultTemperature !== null) body.temperature = config.defaultTemperature;
     const serialized = JSON.stringify(body);
     if (Buffer.byteLength(serialized) > config.maxRequestBodyBytes) throw new APIError(413, "", "Request exceeds the configured byte limit", false, "request_too_large");
-    const controller = new AbortController();
     const abort = () => controller.abort(abortError(externalSignal));
     externalSignal?.addEventListener("abort", abort, { once: true });
     if (externalSignal?.aborted) abort();
@@ -242,7 +247,7 @@ export function createProviderTransport({ config = startupConfig, fetchImpl = gl
       externalSignal?.removeEventListener("abort", abort);
       release?.();
     }
-  };
+  }
 }
 
 export const executeChat = createProviderTransport();

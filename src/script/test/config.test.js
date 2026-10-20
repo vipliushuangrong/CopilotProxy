@@ -185,3 +185,13 @@ test("server startup uses the loaded config and preserves native Bun serving", t
     await import(${JSON.stringify(serverUrl)});
   `, "SERVER_HOST=127.0.0.1\n", true);
 });
+
+test("request logging is captured once with its enabled default and false override", t => {
+  const envPath = envFile(t, "REQUEST_LOG=false\n");
+  const env = {};
+  const captured = loadConfig({ env, envPath });
+  env.REQUEST_LOG = "true";
+  assert.equal(captured.requestLog, false);
+  assert.equal(loadConfig({ env: { REQUEST_LOG: "true" }, envPath }).requestLog, true);
+  assert.equal(loadConfig({ env: {}, envPath: envFile(t, "") }).requestLog, true);
+});

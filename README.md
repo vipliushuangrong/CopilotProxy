@@ -106,6 +106,8 @@ Custom Endpoint 的 `chatLanguageModels.json` 可使用自动发现：
 
 缺少 model / 无效 JSON 为 400，未知模型 404，超大输入 413，队列溢出 503。上游认证、额度、限流保留失败状态；流开始后的错误不伪造成功结束。没有 `/v1/responses`。
 
+WPF 设置与启动共用实际入口旁的 `.env`（优先 `.dist/service.exe`，否则源目录 `start.cmd`）。Build/Rebuild 逐字节保留已有 `.dist/.env`；首次桌面构建仅在配置不存在时从源文件复制，源文件也不存在则使用默认值。设置保存保留未知键，只修改所选运行入口的配置。`REQUEST_LOG=false` 在重启后关闭请求/完成元数据日志，错误仍可见。
+
 ## 配置与限制
 
 完整模板见 [`.env.example`](src/script/.env.example)。按启动快照加载，保存新配置后重启；WPF 保留未知有效配置键。
@@ -136,7 +138,7 @@ npm.cmd --silent --prefix src/script run bench > local-load.json
 
 压测完全本地，不读取个人 `.env`。独立代理进程执行 1,000 请求/50 客户端、100 个 262,144 字符工具历史、队列饱和/取消和三轮 RSS 趋势，JSON 记录 TTFB、p50/p95、吞吐、RSS、队列与缓存。普通 `npm test` 仅选择 `*.test.js`，不会隐式压测。
 
-截至 2026-10-20：143 个 JS 测试、18 个 C# 测试与 VS Debug/Release 构建通过；真实账号 7 个聊天模型基础 JSON/SSE 14/14、5 个视觉模型两路径合计 10/10、7 个模型推理工具三轮对话通过。初始失败、截断、探针修正及具体运行时边界保留在[验证记录](docs/validation/2026-10-20-modernization.md)。这些结果不代表 GUI、实际 SCM、原生 32 位 Windows、无限时长内存稳定性或未来型号已经验收。
+截至 2026-10-20：156 个 JS 测试、24 个 C# 测试与 VS Debug/Release 构建通过；真实账号 7 个聊天模型基础 JSON/SSE 14/14、5 个视觉模型两路径合计 10/10、7 个模型推理工具三轮对话通过。初始失败、截断、探针修正及具体运行时边界保留在[验证记录](docs/validation/2026-10-20-modernization.md)。这些结果不代表 GUI、实际 SCM、原生 32 位 Windows、无限时长内存稳定性或未来型号已经验收。
 
 ## 界面截图
 

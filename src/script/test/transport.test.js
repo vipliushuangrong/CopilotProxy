@@ -15,8 +15,9 @@ async function setup(fetchImpl, overrides = {}) {
   const config = { baseUrlDeepSeek: "https://provider.test", baseUrlMiMo: "https://mimo.test/v1", deepseekApiKey: "fixture-key", mimoApiKey: "fixture-mimo", maxRequestBodyBytes: 1000000, maxUpstreamResponseBytes: 1000000, requestTimeoutMs: 1000, thinkingTimeoutMs: 1000, queueTimeoutMs: 1000, maxRetries: 0, retryBaseDelayMs: 1, compressionLevel: "off", defaultTemperature: null, ...overrides };
   const queue = new ConcurrencyQueue(1, "test", { maxQueueSize: 10, timeoutMs: 1000 });
   const classifications = [];
-  const manager = { acquireModel(model, opts) { classifications.push(opts.thinking); return queue.acquire(0, opts); } };
-  return { execute: createProviderTransport({ config, fetchImpl, manager, reasoningStore: overrides.reasoningStore ?? createReasoningStore() }), config, queue, classifications };
+  let releases = 0;
+  const manager = { async acquireModel(model, opts) { classifications.push(opts.thinking); const release = await queue.acquire(0, opts); return () => { releases++; release(); }; } };
+  return { execute: createProviderTransport({ config, fetchImpl, manager, reasoningStore: overrides.reasoningStore ?? createReasoningStore() }), config, queue, classifications, get releases() { return releases; } };
 }
 
 test("transport preserves complete native history, large tool result, schema, arguments and explicit parameters", async () => {
@@ -358,3 +359,42 @@ test("identical assistant replies within one session restore reasoning from thei
   assert.equal(sent[2].messages[1].reasoning_content, "reason A");
   assert.equal(sent[2].messages[3].reasoning_content, "reason B");
 });
+
+for (const protocol of ["openai", "ollama"]) for (const type of ["text", "thinking", "tool_delta"]) {
+  test(`${protocol} paused ${type} reader finalizes on total deadline without disconnect`, async () => {
+    const { encodeEvents } = await import("../src/protocol.js");
+    let cancelled = 0, finishes = 0;
+    const delta = type === "text" ? { content: "first" } : type === "thinking" ? { reasoning_content: "reason" }
+      : { tool_calls: [{ index: 0, id: "call", type: "function", function: { name: "read_file", arguments: "" } }] };
+    // Native tool fragments wait for completion; text leaves the same call pending.
+    const records = [chunk(delta), ...(protocol === "ollama" && type === "tool_delta" ? [chunk({ content: "first" })] : [])];
+    const h = await setup(async () => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode(records.map(r => `data: ${JSON.stringify(r)}\n\n`).join(""))); },
+      cancel() { cancelled++; },
+    }), { headers: { "content-type": "text/event-stream" } }), { requestTimeoutMs: type === "thinking" ? 1000 : 50, thinkingTimeoutMs: 50 });
+    const client = new AbortController();
+    const response = await encodeEvents(h.execute(request({ think: type === "thinking" }), { signal: client.signal }), {
+      protocol, operation: "chat", stream: true, signal: client.signal,
+      onFinish() { finishes++; }, onCancel() { client.abort(); },
+    });
+    const reader = response.body.getReader();
+    try {
+      assert.equal((await reader.read()).done, false);
+      assert.equal(h.queue.running, 1);
+      // No further downstream demand until well after the total deadline.
+      await new Promise(resolve => setTimeout(resolve, 200));
+      assert.equal(cancelled, 1, "owned upstream cancelled exactly once");
+      assert.equal(h.queue.running, 0, "deadline releases the owned lease without client demand");
+      assert.equal(finishes, 1);
+      assert.equal(h.releases, 1);
+      const failure = new TextDecoder().decode((await reader.read()).value);
+      assert.match(failure, /REQUEST_TIMEOUT/);
+      assert.doesNotMatch(failure, /\[DONE\]/);
+      assert.equal((await reader.read()).done, true);
+      assert.equal(finishes, 1);
+    } finally { await reader.cancel(); }
+    assert.equal(h.queue.running, 0);
+    assert.equal(finishes, 1);
+    assert.equal(h.releases, 1);
+  });
+}

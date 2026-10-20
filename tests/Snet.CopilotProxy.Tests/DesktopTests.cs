@@ -105,6 +105,89 @@ public class DesktopTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DesktopBuildAndRebuildPreserveSelectedDistributionBytes(bool sourceExists)
+    {
+        var script = Path.Combine(directory, "script");
+        var dist = Path.Combine(script, ".dist");
+        Directory.CreateDirectory(dist);
+        var sourcePath = Path.Combine(script, ".env");
+        var distPath = Path.Combine(dist, ".env");
+        byte[] source = System.Text.Encoding.UTF8.GetBytes("SERVER_PORT=11111\nFUTURE_SOURCE=leave-alone\n");
+        byte[] active = System.Text.Encoding.UTF8.GetBytes("# active configuration\r\nSERVER_PORT=23456\r\nDEEPSEEK_API_KEY=fixture-dist\r\nFUTURE_SETTING=keep=this\r\n");
+        if (sourceExists) File.WriteAllBytes(sourcePath, source);
+        File.WriteAllBytes(distPath, active);
+        File.WriteAllText(Path.Combine(dist, "service.exe"), "existing");
+        File.WriteAllText(Path.Combine(script, "build.cmd"), "@echo off\r\necho generated>.dist\\service.exe\r\nexit /b 0\r\n");
+        var controller = new DesktopRuntimeController(script);
+        for (var build = 0; build < 2; build++)
+        {
+            Assert.Equal(0, await controller.BuildAsync(_ => { }, CancellationToken.None));
+            Assert.Equal(active, File.ReadAllBytes(distPath));
+            if (sourceExists) Assert.Equal(source, File.ReadAllBytes(sourcePath));
+            else Assert.False(File.Exists(sourcePath));
+        }
+        Assert.Equal(Path.Combine(dist, "service.exe"), controller.StartPath);
+        Assert.Equal(23456, EnvHandle.LoadFrom(controller.ConfigPath).ServerPort);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void DesktopSettingsUseSelectedRuntimeAndRetainUnknownKeys(bool sourceExists)
+    {
+        var script = Path.Combine(directory, "script");
+        var dist = Path.Combine(script, ".dist");
+        Directory.CreateDirectory(dist);
+        var sourcePath = Path.Combine(script, ".env");
+        var source = "SERVER_PORT=11111\nFUTURE_SOURCE=leave-alone\n";
+        if (sourceExists) File.WriteAllText(sourcePath, source);
+        File.WriteAllText(Path.Combine(dist, "service.exe"), "existing");
+        File.WriteAllText(Path.Combine(dist, ".env"), "SERVER_PORT=23456\nDEEPSEEK_API_KEY=fixture-dist\nFUTURE_SETTING=keep=this\n");
+        var controller = new DesktopRuntimeController(script);
+        var settings = controller.LoadConfiguration();
+        Assert.Equal(23456, settings.ServerPort);
+        Assert.Equal("fixture-dist", settings.DeepSeekApiKey);
+        settings.RequestLog = false;
+        // The property editor can reconstruct the model without JsonIgnore extras.
+        settings.ExtraKeys.Clear();
+        controller.SaveConfiguration(settings);
+        var started = EnvHandle.LoadFrom(controller.ConfigPath);
+        Assert.Equal(23456, started.ServerPort);
+        Assert.Equal("fixture-dist", started.DeepSeekApiKey);
+        Assert.False(started.RequestLog);
+        Assert.Equal("keep=this", started.ExtraKeys["FUTURE_SETTING"]);
+        if (sourceExists) Assert.Equal(source, File.ReadAllText(sourcePath));
+        else Assert.False(File.Exists(sourcePath));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DesktopInitialBuildSeedsOnlyMissingDistributionConfig(bool sourceExists)
+    {
+        var script = Path.Combine(directory, "script");
+        Directory.CreateDirectory(script);
+        var sourcePath = Path.Combine(script, ".env");
+        var source = "# source fallback\r\nSERVER_PORT=24567\r\nFUTURE_SETTING=initial\r\n";
+        if (sourceExists) File.WriteAllText(sourcePath, source);
+        File.WriteAllText(Path.Combine(script, "build.cmd"), "@echo off\r\nmkdir .dist\r\necho generated>.dist\\service.exe\r\nexit /b 0\r\n");
+        var controller = new DesktopRuntimeController(script);
+        Assert.Equal(Path.Combine(script, "start.cmd"), controller.StartPath);
+        Assert.Equal(sourceExists ? 24567 : 11434, controller.LoadConfiguration().ServerPort);
+        Assert.Equal(0, await controller.BuildAsync(_ => { }, CancellationToken.None));
+        var config = controller.LoadConfiguration();
+        Assert.Equal(sourceExists ? 24567 : 11434, config.ServerPort);
+        if (sourceExists)
+        {
+            Assert.Equal(source, File.ReadAllText(controller.ConfigPath));
+            Assert.Equal("initial", config.ExtraKeys["FUTURE_SETTING"]);
+        }
+        else Assert.False(File.Exists(sourcePath));
+    }
+
     private sealed class PreservedOutputFile : IDisposable
     {
         private readonly string path;

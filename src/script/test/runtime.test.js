@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { fileURLToPath } from "node:url";
 import http from "node:http";
 import { existsSync } from "node:fs";
 import { upstreamFixture, jsonReply } from "./fixtures/upstream.js";
@@ -13,11 +14,11 @@ async function openPort() {
   await new Promise(resolve => server.close(resolve));
   return port;
 }
-function start(executable, port, base) {
-  const child = spawn(executable, ["src/server.js"], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+function start(executable, port, base, extraEnv = {}) {
+  const child = spawn(executable, ["src/server.js"], { cwd: fileURLToPath(new URL("..", import.meta.url)), windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
     env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, ComSpec: process.env.ComSpec,
       SERVER_HOST: "127.0.0.1", SERVER_PORT: String(port), DEEPSEEK_BASE_URL: base, DEEPSEEK_API_KEY: "fixture",
-      MIMO_API_KEY: "", RETRY_MAX: "0", NO_COLOR: "1" } });
+      MIMO_API_KEY: "", RETRY_MAX: "0", NO_COLOR: "1", ...extraEnv } });
   let output = "";
   child.stdout.on("data", chunk => { output += chunk; }); child.stderr.on("data", chunk => { output += chunk; });
   child.result = new Promise(resolve => child.once("exit", (code, signal) => resolve({ code, signal, output })));
@@ -72,4 +73,24 @@ test("occupied listener fails explicitly without killing its owner", { timeout: 
   assert.notEqual(result.code, 0);
   assert.match(result.output, /EADDRINUSE/);
   assert.equal(await (await fetch(`http://127.0.0.1:${port}`)).text(), "owner");
+});
+
+for (const enabled of [false, true]) test(`actual startup REQUEST_LOG=${enabled} controls request metadata and retains errors`, { timeout: 10000 }, async t => {
+  const upstream = await upstreamFixture((body, res) => jsonReply(res)); t.after(upstream.close);
+  const port = await openPort(), url = `http://127.0.0.1:${port}`;
+  const child = start(process.execPath, port, upstream.url, { REQUEST_LOG: String(enabled) });
+  t.after(() => { if (child.exitCode === null) child.kill(); });
+  await ready(url, child);
+  const response = await fetch(url + "/api/chat", { method: "POST", body: JSON.stringify({ model: "ds/Future:Case", messages: [{ role: "user", content: "x" }], stream: false }) });
+  assert.equal(response.status, 200); await response.text();
+  await fetch(url + "/stop");
+  const result = await child.result;
+  assert.equal(result.code, 0, result.output);
+  assert.equal(/\[response\]/.test(result.output), enabled, result.output);
+  const owner = http.createServer(); owner.listen(port, "127.0.0.1"); await once(owner, "listening");
+  t.after(() => new Promise(resolve => owner.close(resolve)));
+  const collision = start(process.execPath, port, upstream.url, { REQUEST_LOG: String(enabled) });
+  const failed = await collision.result;
+  assert.notEqual(failed.code, 0);
+  assert.match(failed.output, /startup failed: EADDRINUSE/);
 });

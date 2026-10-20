@@ -529,3 +529,41 @@ test("additional MiMo image supplements keep explicit API nonvision and text-onl
   assert.deepEqual(supplementCapabilities(f.registry.resolve("mimo/mimo-v2.5")).inputModalities, ["text"]);
   assert.equal(upstream.calls.length, 0);
 });
+
+for (const path of ["/v1/chat/completions", "/api/chat"]) {
+  test(`${path} replays its returned MiMo JSON assistant with null tool_calls`, async t => {
+    const f = await fixture(t, (_, res) => { res.setHeader("content-type", "application/json"); res.end(mimoNullableJSON); });
+    const first = await f.post(path, { ...request, stream: false, think: false });
+    assert.equal(first.status, 200);
+    const data = await first.json();
+    const assistant = data.message ?? data.choices[0].message;
+    assert.equal(assistant.tool_calls, null);
+    const messages = [...request.messages, assistant, { role: "user", content: "next" }];
+    const next = await f.post(path, { ...request, messages, stream: false, think: false });
+    assert.equal(next.status, 200, await next.text());
+    assert.equal(f.upstream.calls.length, 2);
+    assert.deepEqual(f.upstream.calls[1].messages, messages);
+    for (const tool_calls of [{}, "invalid", 42, false]) {
+      const invalid = await f.post(path, { ...request, messages: [...request.messages, { ...assistant, tool_calls }], stream: false });
+      assert.equal(invalid.status, 400);
+    }
+    assert.equal(f.upstream.calls.length, 2);
+  });
+}
+
+for (const path of ["/v1/chat/completions", "/api/chat"]) {
+  test(`${path} paused response deadline clears actual app active requests`, async t => {
+    const f = await fixture(t, (_, res) => {
+      res.setHeader("content-type", "text/event-stream");
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "first" }, finish_reason: null }] })}\n\n`);
+    }, { requestTimeoutMs: 100, thinkingTimeoutMs: 100 });
+    const response = await f.app.fetch(new Request(f.url + path, { method: "POST", body: JSON.stringify({ ...request, stream: true, think: false }) }));
+    const reader = response.body.getReader(); t.after(() => reader.cancel());
+    assert.equal((await reader.read()).done, false);
+    await new Promise(resolve => setTimeout(resolve, 250));
+    assert.equal(f.queue.running, 0);
+    assert.equal((await (await fetch(f.url + "/api/stats")).json()).active_requests, 0);
+    assert.match(new TextDecoder().decode((await reader.read()).value), /REQUEST_TIMEOUT/);
+    assert.equal((await reader.read()).done, true);
+  });
+}

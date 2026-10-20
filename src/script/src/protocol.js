@@ -147,11 +147,20 @@ export function errorBody(error, protocol = "openai") {
 // returns the iterator even while no pull is pending (downstream backpressure).
 export async function encodeEvents(events, { protocol, stream, operation, signal, model,
   onDone = () => {}, onFinish = () => {}, onCancel = () => {} } = {}) {
+  signal = events.signal ? AbortSignal.any([events.signal, ...(signal ? [signal] : [])]) : signal;
   const iterator = events[Symbol.asyncIterator]();
-  let closed = false, finalized = false, terminal = false;
+  let bodyController, bodyClosed = false;
+  let finalized = false, terminal = false;
   const finalize = () => { if (!finalized) { finalized = true; signal?.removeEventListener("abort", abort); onFinish(); } };
-  const close = async () => { if (!closed) { closed = true; try { await iterator.return?.(); } finally { finalize(); } } };
-  const abort = () => { onCancel(); void close().catch(() => {}); };
+  let closing;
+  const close = () => closing ??= (async () => { try { await iterator.return?.(); } finally { finalize(); } })();
+  const finishBody = error => {
+    if (!bodyController || bodyClosed) return;
+    bodyClosed = true;
+    if (error && (!signal?.aborted || error.code === "REQUEST_TIMEOUT")) bodyController.enqueue(encoder.encode(record(errorBody(error, protocol))));
+    bodyController.close();
+  };
+  const abort = () => { onCancel(); void close().then(() => finishBody(signal.reason)).catch(() => {}); };
   signal?.addEventListener("abort", abort, { once: true });
   const id = "chatcmpl-" + randomUUID(), created = Math.floor(Date.now() / 1000);
   const nativeBase = { model, created_at: new Date().toISOString() };
@@ -160,7 +169,7 @@ export async function encodeEvents(events, { protocol, stream, operation, signal
     ...(event.usage.prompt_tokens !== undefined ? { prompt_eval_count: event.usage.prompt_tokens } : {}),
     ...(event.usage.completion_tokens !== undefined ? { eval_count: event.usage.completion_tokens } : {}) };
   async function next() {
-    if (signal?.aborted) throw protocolError(499, "REQUEST_ABORTED", "Request aborted");
+    if (signal?.aborted) throw signal.reason?.code === "REQUEST_TIMEOUT" ? signal.reason : protocolError(499, "REQUEST_ABORTED", "Request aborted");
     const item = await iterator.next();
     if (item.done && !terminal) throw protocolError(502, "truncated_upstream_stream", "Upstream ended without a completion");
     if (item.value?.type === "done") { terminal = true; await onDone(item.value.message, item.value); await close(); }
@@ -205,24 +214,25 @@ export async function encodeEvents(events, { protocol, stream, operation, signal
       ...(event.type === "done" && event.usage !== undefined ? { usage: event.usage } : {}) }) + (event.type === "done" ? "data: [DONE]\n\n" : "");
   }
   const body = new ReadableStream({
+    start(controller) { bodyController = controller; if (signal?.aborted) abort(); },
     async pull(controller) {
       try {
         let item = first; first = null;
         while (true) {
           item ??= await next();
+          if (bodyClosed) return;
           const text = encode(item.value);
           if (text) controller.enqueue(encoder.encode(text));
-          if (item.value.type === "done") { controller.close(); break; }
+          if (item.value.type === "done") { finishBody(); break; }
           if (text) break;
           item = null;
         }
       } catch (error) {
         await close();
-        if (!signal?.aborted) controller.enqueue(encoder.encode(record(errorBody(error, protocol))));
-        controller.close();
+        finishBody(error);
       }
     },
-    async cancel() { onCancel(); await close(); },
+    async cancel() { bodyClosed = true; onCancel(); await close(); },
   }, { highWaterMark: 0 });
   return new Response(body, { headers: { "content-type": protocol === "ollama" ? "application/x-ndjson" : "text/event-stream", "cache-control": "no-cache" } });
 }

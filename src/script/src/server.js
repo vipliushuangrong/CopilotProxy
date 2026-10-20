@@ -17,7 +17,7 @@ import { handleServiceCommand } from "./win-service.js";
 export async function startServer({ runtime = getRuntime(), serverConfig = config,
   registry = modelRegistry, executeChat, reasoningStore = _crossReqReasoningCache } = {}) {
   const manager = ModelConcurrencyManager.getInstance();
-  const lifecycle = { queueStats: () => manager.getStats(), setLanguage, onRequest: reqLog };
+  const lifecycle = { queueStats: () => manager.getStats(), setLanguage, onRequest: serverConfig.requestLog ? reqLog : undefined };
   const app = createApp({ config: serverConfig, registry, executeChat, reasoningStore, lifecycle });
   let server, closing;
   const close = () => closing ??= (async () => {

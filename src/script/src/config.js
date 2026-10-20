@@ -35,6 +35,7 @@ export function loadConfig({ env = process.env, envPath } = {}) {
   }
 
   return {
+    requestLog: text("REQUEST_LOG", "true").toLowerCase() === "true",
     host: text("SERVER_HOST", "127.0.0.1"),
     port: integer("SERVER_PORT", 11434, 1, 65535),
     baseUrlDeepSeek: text("DEEPSEEK_BASE_URL", "https://api.deepseek.com").replace(/\/+$/, ""),

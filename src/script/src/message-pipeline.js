@@ -54,7 +54,7 @@ export function normalizeMessages(messages, { protocol = "openai", tools, sessio
       if (protocol === "ollama") delete message.tool_name;
       pending = pending.filter(c => c !== matched);
     }
-    if (message.tool_calls !== undefined) {
+    if (message.tool_calls != null) {
       if (message.role !== "assistant" || !Array.isArray(message.tool_calls)) throw error("invalid_messages", "Only assistant messages may contain an array of tool calls");
       // Historical calls may use tools no longer present in the current request.
       message.tool_calls = message.tool_calls.map((call, index) => {

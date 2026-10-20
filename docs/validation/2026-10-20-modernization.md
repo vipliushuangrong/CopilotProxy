@@ -1,8 +1,24 @@
 # CopilotProxy 现代化验证记录
 
-日期：2026-10-20（Asia/Shanghai）。原始基线 `b4f6f97841439e6437c87c40818682bf2601cd62`；Task 9 集成基线 `161118aa482eafc57a35d265fd701b8750e999ff`。HTTP 产品实现最后修改于 `482c96b`，后续针对启动器、架构、测试选择和文档的修改不改变已验收的供应商请求链路。
+日期：2026-10-20（Asia/Shanghai）。原始基线 `b4f6f97841439e6437c87c40818682bf2601cd62`；Task 9 集成基线 `161118aa482eafc57a35d265fd701b8750e999ff`；最终整分支修复基线 `cac6523535f995dfb774db7b64fc0bfc40beb020`。本轮修复更新下列测试数及传输/配置/桌面行为；旧原始证据仍按历史结果保留。
 
 38 项发现均有对应实现与本地回归；这不等于实际 GUI、SCM、远程 CI 或未来供应商模型已验收。最初[全量审查](../superpowers/reviews/2026-10-20-full-code-review.md)和[获批设计](../superpowers/specs/2026-10-20-proxy-modernization-design.md)保留历史依据。最终整分支独立评审、密钥终检和推送由控制器另行执行；本次未发布 release。
+
+## 最终整分支审查修复
+
+I1：响应编码器观察传输自己的总超时信号，不依赖下游继续读取即可归还迭代器。六个暂停读取用例覆盖 OpenAI/native 编码的文本、推理及工具增量，验证取消自有上游、槽位与 onFinish 恰好释放一次、输出 REQUEST_TIMEOUT 且没有假成功终止。另两个实际应用用例验证暂停读取时 active_requests 也归零；原有外部取消及 JSON/SSE 成败回归仍通过。
+
+I2：历史消息的可选 `tool_calls:null` 视为空，转发时保留。两个实际 localhost 端点均使用既有 MiMo JSON 形状，将完整原样返回的助手追加到第二轮后成功；非空非法形状仍返回 400，合法工具历史和推理回归仍通过。
+
+I3：MainWindowModel 的实际构建/设置操作委托给 DesktopRuntimeController，App.StartPath、EnvHandle.Load/Save 和启动共用所选入口的配置。六个生产引用控制器用例（构建用例执行实际 CmdHandle 子进程）验证：源配置不同或缺失时 Build/Rebuild 保留分发配置字节；属性编辑器未返回隐藏键时仍保留端口、Key 与未知值；首次构建仅给缺失配置复制源字节或写入默认值，源模式回退保留。这是控制器/进程验证，不是 WPF 弹窗验收。
+
+M1：loadConfig 捕获 REQUEST_LOG，startServer 按快照启用日志。默认/快照回归和真实启动子进程验证 false 关闭元数据、true 保留元数据，端口冲突仍走独立错误通道。
+
+全新 npm ci 后顺序执行：JS **156/156**、实际 C# **24/24**、实际 VS MSBuild Debug/Release 均退出 0。记录为 `.superpowers/sdd/2026-10-20-proxy-modernization/final-fix-{npm-ci,js-full,csharp-full,vs-debug,vs-release}.{stdout.log,stderr.log,exit.json}`。
+
+本轮 Node x64/Bun 冒烟 16/16、Node x86 WOW64 冒烟 13/13、实际 WPF publish/ZIP 六处哨兵检查均通过。Release 和 scratch publish 各输出 72 行既有 nullable 警告（36 个位置，WPF 临时/最终编译重复）；本轮增量 Debug/C# 命令未输出警告，不代表所有警告消失。证据另见 `final-fix-{build-smoke,x86-smoke-final,package,bench}`。
+
+本轮本地负载普通 1000/1000、大工具历史 100/100、三波各 100/100，实际槽位峰值 15、排队峰值 35；第 51 个请求返回 503 且未触达上游；50 个同时取消在 55.89 ms 后全零。仅取消网络关闭传播期间观测到 16，非取消阶段不超过 15，仍遵循既有 Ruling 15。独立代理 RSS 峰值 370,638,848 bytes，后三波结束为 358,973,440 → 290,799,616 → 294,547,456 bytes；短时回落不证明长期稳定。普通 p50/p95 为 118.66/202.50 ms、吞吐 383.20 req/s；大工具历史为 481.52/790.20 ms、86.80 req/s。完整新采样和产物路径在本地 final-fix-report.md 记录；以下旧性能曲线保留历史身份。既有 nullable 警告及 GUI/SCM/真实供应商/远程 CI 边界未重新标记为通过；本轮没有付费供应商请求。
 
 ## 可执行检查与证据位置
 
@@ -20,7 +36,7 @@ powershell -NoProfile -File tests/scripts/Validate-Package.ps1
 powershell -NoProfile -File tests/scripts/Release-Smoke.ps1
 ```
 
-`npm test` 明确选择 `test/*.test.js`，143 个真实测试通过，不运行 `load.mjs`；原来的 145 个计数额外包含两个被自动发现的 fixture 模块。全新 `npm ci`、JS 143/143、C# 18/18、实际 Visual Studio Professional 18.11.0 MSBuild Debug/Release 均退出 0。Debug、Release、scratch publish 分别输出 74、37、74 行既有 nullable 警告，受 WPF 临时/最终编译与增量编译影响，不把少输出警告说成已修复。初次 C# 检查在同时 npm ci 时出现 BG1002/BG1003（字面 `**/*.xaml`）；之后顺序执行实际 VS 编译和同一 C# 命令均通过，未修改项目文件。并发目录替换是可能原因，未把推断当作确定根因。
+Task 9 历史快照： `npm test` 明确选择 `test/*.test.js`，143 个真实测试通过，不运行 `load.mjs`；原来的 145 个计数额外包含两个被自动发现的 fixture 模块。全新 `npm ci`、JS 143/143、C# 18/18、实际 Visual Studio Professional 18.11.0 MSBuild Debug/Release 均退出 0。Debug、Release、scratch publish 分别输出 74、37、74 行既有 nullable 警告，受 WPF 临时/最终编译与增量编译影响，不把少输出警告说成已修复。初次 C# 检查在同时 npm ci 时出现 BG1002/BG1003（字面 `**/*.xaml`）；之后顺序执行实际 VS 编译和同一 C# 命令均通过，未修改项目文件。并发目录替换是可能原因，未把推断当作确定根因。
 
 本机完整证据位于忽略目录 `.superpowers/sdd/2026-10-20-proxy-modernization/`：`task-9-{npm-ci-final,js-final,csharp-final,vs-debug,vs-release,build,x86-build,package,release}` 各有 `.stdout.log`、`.stderr.log`、`.exit.json`（明确子进程退出码）。`task-9-report.md` 记录最终 SHA、确切命令与分发路径。独立外部证据根目录为 `D:/codex/artifacts/copilotproxy-audit-20261020/`；下列 JSON 文件均指该目录，包含当时 revision/时间和清洗后的状态，不随仓库分发。没有将私有 env 或密钥复制进仓库。
 

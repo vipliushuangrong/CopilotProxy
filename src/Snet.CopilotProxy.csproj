@@ -9,7 +9,7 @@
 		<ApplicationIcon>icon.ico</ApplicationIcon>
 		<Company>Snet.cn</Company>
 		<Product>CopilotProxy</Product>
-		<Version>1.0.1.7</Version>
+		<Version>1.0.1.8</Version>
 		<PackageLicenseExpression>MIT</PackageLicenseExpression>
 		<PackageReadmeFile>README.md</PackageReadmeFile>
 		<SatelliteResourceLanguages>zh-Hans;en</SatelliteResourceLanguages>

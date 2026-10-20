@@ -1,5 +1,7 @@
 # CopilotProxy Modernization Implementation Plan
 
+当前执行状态（2026-10-20）：Tasks 1–8 及其针对性修正已完成逐项评审；Task 9 完成本地压测、全新依赖/测试/构建、文档与已有真实验收证据汇总。最终整分支独立评审和推送由控制器另行执行，未执行外部发布。见[当前验证记录及 38 项映射](../../validation/2026-10-20-modernization.md)。下方步骤与复选框保留获批计划的历史执行说明，当前状态以验证记录为准；不能把未执行的 GUI/真实 SCM 项视为通过。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 修复全量审查的 38 项问题，提供自动发现官方模型、符合当前协议并可验证可靠性的 CopilotProxy。

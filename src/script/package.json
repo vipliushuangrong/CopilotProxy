@@ -7,10 +7,11 @@
   "scripts": {
     "start": "bun --smol run src/server.js",
     "start:prod": "bun --smol run src/server.js",
-    "start:node:prod": "node --expose-gc --max-old-space-size=4096 src/server.js",
+    "start:node:prod": "node --expose-gc src/server.js",
     "dev": "bun --watch --smol src/server.js",
     "node": "node --expose-gc src/server.js",
-    "test": "node --test"
+    "test": "node --test test/*.test.js",
+    "bench": "node test/load.mjs"
   },
   "dependencies": {
     "hono": "4.13.13",

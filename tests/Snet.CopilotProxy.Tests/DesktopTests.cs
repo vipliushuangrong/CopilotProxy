@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
-using System.Net.Http;
 using System.Net.Sockets;
 using System.ComponentModel.DataAnnotations;
 using Snet.CopilotProxy;
@@ -33,18 +32,16 @@ public class DesktopTests : IDisposable
     [Fact]
     public void DebugOutputContainsScriptsAtProductionStartupPaths()
     {
+        using var service = new PreservedOutputFile(Path.Combine(App.DistPath, "service.exe"));
+        var configPath = Path.Combine(App.ScriptPath, ".env");
+        using var config = new PreservedOutputFile(configPath);
         Assert.Equal(Path.Combine(AppContext.BaseDirectory, "script"), App.ScriptPath);
         Assert.True(File.Exists(App.BuildPath));
         Assert.True(File.Exists(App.StartPath));
         Assert.Equal(Path.Combine(App.ScriptPath, "start.cmd"), App.StartPath);
-        var configPath = Path.Combine(App.ScriptPath, ".env");
-        try
-        {
-            EnvHandle.Save(new EnvConfigModel { ServerPort = 23456 });
-            Assert.Equal(23456, EnvHandle.LoadFrom(configPath).ServerPort);
-            Assert.Equal(23456, EnvHandle.Load().ServerPort);
-        }
-        finally { File.Delete(configPath); }
+        EnvHandle.Save(new EnvConfigModel { ServerPort = 23456 });
+        Assert.Equal(23456, EnvHandle.LoadFrom(configPath).ServerPort);
+        Assert.Equal(23456, EnvHandle.Load().ServerPort);
     }
 
     [Fact]
@@ -58,13 +55,76 @@ public class DesktopTests : IDisposable
     [Fact]
     public void PartialBuildDirectoryDoesNotRedirectStartupConfiguration()
     {
+        using var service = new PreservedOutputFile(Path.Combine(App.DistPath, "service.exe"));
+        var distExisted = Directory.Exists(App.DistPath);
         Directory.CreateDirectory(App.DistPath);
         try
         {
             Assert.Equal(Path.Combine(App.ScriptPath, "start.cmd"), App.StartPath);
             Assert.Equal(Path.Combine(App.ScriptPath, ".env"), EnvHandle.GetEnvPath());
         }
-        finally { Directory.Delete(App.DistPath); }
+        finally { if (!distExisted) Directory.Delete(App.DistPath); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ExistingArtifactsSurviveStartupPathScenarios(bool debugScenario)
+    {
+        var servicePath = Path.Combine(App.DistPath, "service.exe");
+        var configPath = Path.Combine(App.ScriptPath, ".env");
+        using var originalService = new PreservedOutputFile(servicePath);
+        using var originalConfig = new PreservedOutputFile(configPath);
+        var distExisted = Directory.Exists(App.DistPath);
+        Directory.CreateDirectory(App.DistPath);
+        var sentinel = Path.Combine(App.DistPath, "task7-sentinel-" + Guid.NewGuid());
+        byte[] serviceBytes = [0x4d, 0x5a, 0, 0x17, 0xff];
+        byte[] configBytes = System.Text.Encoding.UTF8.GetBytes("SERVER_PORT=34567\nFUTURE_SETTING=preserve\n");
+        byte[] sentinelBytes = [0, 1, 2, 0xff];
+        try
+        {
+            File.WriteAllBytes(servicePath, serviceBytes);
+            File.WriteAllBytes(configPath, configBytes);
+            File.WriteAllBytes(sentinel, sentinelBytes);
+            Assert.Equal(servicePath, App.StartPath);
+            Assert.Equal(Path.Combine(App.DistPath, ".env"), EnvHandle.GetEnvPath());
+
+            if (debugScenario) DebugOutputContainsScriptsAtProductionStartupPaths();
+            else PartialBuildDirectoryDoesNotRedirectStartupConfiguration();
+
+            Assert.Equal(serviceBytes, File.ReadAllBytes(servicePath));
+            Assert.Equal(configBytes, File.ReadAllBytes(configPath));
+            Assert.Equal(sentinelBytes, File.ReadAllBytes(sentinel));
+            Assert.Equal(servicePath, App.StartPath);
+        }
+        finally
+        {
+            File.Delete(sentinel);
+            File.Delete(servicePath);
+            if (!distExisted) Directory.Delete(App.DistPath);
+        }
+    }
+
+    private sealed class PreservedOutputFile : IDisposable
+    {
+        private readonly string path;
+        private readonly string backup;
+
+        public PreservedOutputFile(string path)
+        {
+            this.path = Path.GetFullPath(path);
+            var outputRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(AppContext.BaseDirectory)) + Path.DirectorySeparatorChar;
+            if (!this.path.StartsWith(outputRoot, StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException("Fixture path must stay inside this test output directory.", nameof(path));
+            backup = this.path + ".task7-" + Guid.NewGuid() + ".backup";
+            if (File.Exists(this.path)) File.Move(this.path, backup);
+        }
+
+        public void Dispose()
+        {
+            if (File.Exists(path)) File.Delete(path);
+            if (File.Exists(backup)) File.Move(backup, path);
+        }
     }
 
     [Theory]

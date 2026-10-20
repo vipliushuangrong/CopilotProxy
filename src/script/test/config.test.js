@@ -33,6 +33,26 @@ test("explicit environment values take precedence over the file, including empty
   assert.equal(env.SERVER_PORT, "18081");
 });
 
+test("blank env file selectors load the implicit cwd file", t => {
+  const configUrl = new URL("../src/config.js", import.meta.url).href;
+  runModule(t, `
+    import assert from "node:assert/strict";
+    import { writeFileSync } from "node:fs";
+    const { loadConfig } = await import(${JSON.stringify(configUrl)});
+    writeFileSync(".env", "SERVER_PORT=18080\\n");
+    for (const selector of ["", "   "]) {
+      assert.equal(loadConfig({ env: { SNET_ENV_PATH: selector } }).port, 18080);
+      assert.equal(loadConfig({ env: {}, envPath: selector }).port, 18080);
+    }
+  `, "", true);
+});
+
+test("nonempty explicit missing env paths fail instead of using defaults", t => {
+  const missing = join(dirname(envFile(t, "")), "missing.env");
+  assert.throws(() => loadConfig({ env: {}, envPath: missing }), { code: "ENOENT" });
+  assert.throws(() => loadConfig({ env: { SNET_ENV_PATH: missing } }), { code: "ENOENT" });
+});
+
 test("blank values use defaults and no fixed model is exposed", t => {
   const config = loadConfig({ env: { SERVER_HOST: " ", SERVER_PORT: "", DEFAULT_TEMPERATURE: "", DEFAULT_MODEL: "legacy-model" }, envPath: envFile(t, "") });
   assert.equal(config.host, "127.0.0.1");

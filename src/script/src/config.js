@@ -7,14 +7,15 @@ export function getRuntime() {
 }
 
 export function loadConfig({ env = process.env, envPath } = {}) {
-  const path = envPath ?? env.SNET_ENV_PATH ?? resolve(process.cwd(), ".env");
+  const explicitPath = (envPath ?? env.SNET_ENV_PATH)?.trim();
+  const path = explicitPath || resolve(process.cwd(), ".env");
   try {
     const file = parseEnv(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
     for (const [key, value] of Object.entries(file)) {
       if (env[key] === undefined) env[key] = value;
     }
   } catch (error) {
-    if (error.code !== "ENOENT" || envPath !== undefined || env.SNET_ENV_PATH) throw error;
+    if (error.code !== "ENOENT" || explicitPath) throw error;
   }
 
   const text = (key, fallback) => env[key]?.trim() || fallback;

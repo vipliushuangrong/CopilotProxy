@@ -19,12 +19,6 @@ public class EnvConfigModel
     public int ServerPort { get; set; } = 11434;
 
     /// <summary>
-    /// 默认模型，客户端未指定时使用
-    /// </summary>
-    [Description("默认模型")]
-    public string DefaultModel { get; set; } = "ds/deepseek-v4-pro";
-
-    /// <summary>
     /// 绑定主机地址，默认 127.0.0.1（仅本地访问）
     /// </summary>
     [Description("绑定地址（默认 127.0.0.1）")]
@@ -94,10 +88,11 @@ public class EnvConfigModel
     #region 提示词压缩配置
 
     /// <summary>
-    /// 提示词压缩级别，可选值：off / lite / caveman / rtk / ultra / delta / stacked / aggressive / standard
+    /// 提示词压缩级别，可选值：off / lite
     /// 不同级别对应不同的压缩策略和 Token 节省率
     /// </summary>
-    [Description("提示词压缩级别：off / lite / caveman / rtk / ultra / delta / stacked / aggressive / standard（默认 off）")]
+    [Description("提示词压缩级别：off / lite（默认 off）")]
+    [RegularExpression(@"^(off|lite)$", ErrorMessage = "压缩级别必须为 off 或 lite")]
     public string CompressionLevel { get; set; } = "off";
 
     #endregion
@@ -166,9 +161,9 @@ public class EnvConfigModel
     /// <summary>
     /// 默认模型温度（0-2），留空表示不设置，由 API 自行决定
     /// </summary>
-    [Description("默认温度（0-2，默认 0.1）")]
+    [Description("默认温度（0-2，留空由 API 决定）")]
     [Range(0, 2, ErrorMessage = "温度必须在 0-2 之间")]
-    public double? DefaultTemperature { get; set; } = 0.1;
+    public double? DefaultTemperature { get; set; }
 
     #endregion
 

@@ -7,7 +7,6 @@ using Snet.Windows.Controls.data;
 using Snet.Windows.Controls.property;
 using Snet.Windows.Core.handler;
 using System.IO;
-using System.Net.Http;
 using System.Windows;
 
 namespace Snet.CopilotProxy
@@ -25,7 +24,7 @@ namespace Snet.CopilotProxy
         /// 需要在整个应用程序生命周期内保持存活
         /// （持有 Mutex 的所有权，释放后其他实例就能成为首实例）
         /// </summary>
-        private SingleInstanceHandle _singleInstance;
+        private SingleInstanceHandle? _singleInstance;
 
         /// <summary>
         /// 脚本目录路径（相对于应用程序基目录的 script 子目录）
@@ -173,28 +172,27 @@ namespace Snet.CopilotProxy
         #region 应用生命周期事件
 
         /// <summary>
-        /// 应用退出时：HTTP /stop 优雅关闭 → 等待0.5s → 强制杀进程
+        /// 应用退出时：取消并等待本实例启动的子进程退出
         /// </summary>
-        private async void OnExit(object sender, ExitEventArgs e)
+        private void OnExit(object sender, ExitEventArgs e)
         {
-            _singleInstance?.Dispose();
-            await StopServiceAsync();        // HTTP /stop (JS graceful shutdown)
-            _mainModel?.Shutdown();           // Cancel CTS + kill running process
-            InjectionWpf.ClearService();
+            try { _mainModel?.ShutdownAsync().GetAwaiter().GetResult(); }
+            finally
+            {
+                _singleInstance?.Dispose();
+                InjectionWpf.ClearService();
+            }
         }
 
         private MainWindowModel? _mainModel;
 
         /// <summary>
-        /// 应用启动时：清理残留服务 → 注入参数设置控件 → 注册全局异常捕获 → 打开主窗口
+        /// 应用启动时：确认实例所有权 → 注入控件 → 注册异常捕获 → 打开主窗口
         /// </summary>
-        private async void OnStartup(object sender, StartupEventArgs e)
+        private void OnStartup(object sender, StartupEventArgs e)
         {
             //判断是不是唯一打开
-            SingleInstance(e);
-
-            // 尝试优雅关闭可能残留的旧代理服务（上次异常退出遗留）
-            await StopStaleServiceAsync();
+            if (!SingleInstance(e)) return;
 
             // 注入参数设置控件到 DI 容器
             PropertyControl control = new PropertyControl();
@@ -213,7 +211,7 @@ namespace Snet.CopilotProxy
             window.Show();
 
             // Show() 之后窗口的 HWND 才真正创建，注册后启动管道监听
-            _singleInstance.RegisterMainWindow(window);
+            _singleInstance!.RegisterMainWindow(window);
             _singleInstance.StartListening();
         }
 
@@ -221,7 +219,7 @@ namespace Snet.CopilotProxy
         /// 唯一实例处理流程
         /// </summary>
         /// <param name="e"></param>
-        private void SingleInstance(StartupEventArgs e)
+        private bool SingleInstance(StartupEventArgs e)
         {
             _singleInstance = new SingleInstanceHandle("Snet.CopilotProxy", out bool isFirst);      // 输出：是否是首实例
 
@@ -230,9 +228,10 @@ namespace Snet.CopilotProxy
                 _singleInstance.SignalFirstInstance(e.Args);
                 _singleInstance.Dispose();
                 Shutdown(0);
-                return;
+                return false;
             }
             _singleInstance.SignalReceived += OnWakeup;
+            return true;
         }
 
         /// <summary>
@@ -240,7 +239,7 @@ namespace Snet.CopilotProxy
         /// </summary>
         private void OnWakeup(string[] args)
         {
-            _singleInstance.BringToFront();
+            _singleInstance?.BringToFront();
         }
 
         #endregion
@@ -369,56 +368,6 @@ namespace Snet.CopilotProxy
 
         #endregion
 
-        #region 服务清理
-
-        /// <summary>
-        /// 从配置文件中读取服务端口，失败时返回默认端口 11434
-        /// </summary>
-        private static int GetServicePort()
-        {
-            try
-            {
-                return handler.EnvHandle.Load().ServerPort;
-            }
-            catch { }
-            return 11434;
-        }
-
-        /// <summary>
-        /// 启动时尝试优雅关闭可能残留的旧代理服务进程（上次异常退出遗留）
-        /// 使用 HTTP /stop 端点通知服务退出，超时 3 秒后忽略
-        /// </summary>
-        private static async Task StopStaleServiceAsync()
-        {
-            try
-            {
-                var port = GetServicePort();
-                using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
-                await http.GetAsync($"http://127.0.0.1:{port}/stop");
-            }
-            catch (Exception ex)
-            {
-                // 清理失败通常是因为没有残留服务，记录日志即可
-                LogHelper.Error(string.Format(App.LanguageOperate.GetLanguageValue("Error_StopStaleServiceFailed"), ex.Message), "Snet.CopilotProxy.log", ex);
-            }
-        }
-
-        /// <summary>
-        /// 应用退出时优雅关闭代理服务，使用 HTTP /stop 端点通知服务退出
-        /// </summary>
-        private static async Task StopServiceAsync()
-        {
-            try
-            {
-                var port = GetServicePort();
-                using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
-                await http.GetAsync($"http://127.0.0.1:{port}/stop");
-                await Task.Delay(500);
-            }
-            catch { }
-        }
-
-        #endregion
     }
 
 }

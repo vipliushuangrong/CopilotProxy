@@ -61,24 +61,32 @@ public static partial class CmdHandle
         }
 
         // 长运行服务去掉固定超时 — 否则 ReadLineAsync 10 分钟后被取消停止日志读取
-        var ct = cancellationToken;
-
         using var process = new Process { StartInfo = psi };
+        cancellationToken.ThrowIfCancellationRequested();
         process.Start();
-        // 通知上层进程已启动，便于后续精准终止
-        onProcessStarted?.Invoke(process);
-
-        // 并行读取 stdout 和 stderr（plain 模式下日志走 stderr 避免单管道阻塞）
-        var stdoutTask = ReadStreamAsync(process.StandardOutput, onOutput, ct);
-        var stderrTask = ReadStreamAsync(process.StandardError, onOutput, ct);
-
-        await Task.WhenAll(stdoutTask, stderrTask);
-        await process.WaitForExitAsync(ct);
-
-        if (process.ExitCode != 0 && !ct.IsCancellationRequested)
+        var stdoutTask = ReadStreamAsync(process.StandardOutput, onOutput, cancellationToken);
+        var stderrTask = ReadStreamAsync(process.StandardError, onOutput, cancellationToken);
+        using var registration = cancellationToken.Register(() => KillOwned(process));
+        try
+        {
+            onProcessStarted?.Invoke(process);
+            await process.WaitForExitAsync().ConfigureAwait(false);
+            await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
+        }
+        finally
+        {
+            KillOwned(process);
+            await process.WaitForExitAsync().ConfigureAwait(false);
+            await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
             onExit?.Invoke(process.ExitCode);
-
+        }
         return process.ExitCode;
+    }
+
+    private static void KillOwned(Process process)
+    {
+        try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+        catch (InvalidOperationException) { } // Exit raced cancellation.
     }
 
     #endregion
@@ -97,7 +105,7 @@ public static partial class CmdHandle
         {
             while (true)
             {
-                var line = await reader.ReadLineAsync(ct);
+                var line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
                 if (line == null) break; // 流已关闭
 
                 if (line.Length > 0)

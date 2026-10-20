@@ -1,5 +1,6 @@
 using Snet.CopilotProxy.models;
 using System.IO;
+using System.Globalization;
 
 namespace Snet.CopilotProxy.handler;
 
@@ -16,9 +17,10 @@ public static class EnvHandle
     /// 从 script/.env 文件反序列化为 EnvConfigModel 对象
     /// 始终读取 script/.env（与 Save 保持一致），文件不存在时返回默认值模型
     /// </summary>
-    public static EnvConfigModel Load()
+    public static EnvConfigModel Load() => LoadFrom(Path.Combine(AppContext.BaseDirectory, "script", ".env"));
+
+    public static EnvConfigModel LoadFrom(string path)
     {
-        var path = Path.Combine(AppContext.BaseDirectory, "script", ".env");
         var model = new EnvConfigModel();
 
         if (!File.Exists(path))
@@ -43,7 +45,6 @@ public static class EnvHandle
 
         // 将解析出的键值对映射到模型的各个属性，未配置则使用默认值
         model.ServerPort = GetInt(envMap, "SERVER_PORT", 11434);
-        model.DefaultModel = GetString(envMap, "DEFAULT_MODEL", "ds/deepseek-v4-pro");
         model.DeepSeekBaseUrl = GetString(envMap, "DEEPSEEK_BASE_URL", "https://api.deepseek.com");
         model.DeepSeekApiKey = GetString(envMap, "DEEPSEEK_API_KEY", "");
         model.MiMoBaseUrl = GetString(envMap, "MIMO_BASE_URL", "https://api.xiaomimimo.com/v1");
@@ -58,7 +59,7 @@ public static class EnvHandle
         model.ThinkingTimeoutMs = GetInt(envMap, "THINKING_TIMEOUT_MS", 300000);
         model.RequestTimeoutMs = GetInt(envMap, "REQUEST_TIMEOUT_MS", 300000);
         model.DefaultContextLength = GetInt(envMap, "DEFAULT_CONTEXT_LENGTH", 262144);
-        model.DefaultTemperature = GetDouble(envMap, "DEFAULT_TEMPERATURE", 0.1);
+        model.DefaultTemperature = GetDouble(envMap, "DEFAULT_TEMPERATURE", null);
         model.SessionKeepaliveEnabled = GetBool(envMap, "SESSION_KEEPALIVE_ENABLED", true);
         model.SessionKeepaliveIntervalMs = GetInt(envMap, "SESSION_KEEPALIVE_INTERVAL_MS", 60000);
         model.SessionKeepaliveIdleTimeoutMs = GetInt(envMap, "SESSION_KEEPALIVE_IDLE_TIMEOUT_MS", 1800000);
@@ -72,6 +73,8 @@ public static class EnvHandle
         model.ToolOutputHeadChars = GetInt(envMap, "TOOL_OUTPUT_HEAD_CHARS", 6000);
         model.ToolOutputTailChars = GetInt(envMap, "TOOL_OUTPUT_TAIL_CHARS", 2000);
 
+        envMap.Remove("DEFAULT_MODEL");
+        model.ExtraKeys = envMap;
         return model;
     }
 
@@ -103,9 +106,6 @@ public static class EnvHandle
             "#  All settings have sensible defaults. Only change what you need.",
             "# ============================================================",
             "",
-            "# --- Model Selection ---",
-            $"DEFAULT_MODEL={model.DefaultModel}",
-            "",
             "# --- Server ---",
             $"SERVER_HOST={model.ServerHost}",
             $"SERVER_PORT={model.ServerPort}",
@@ -119,10 +119,10 @@ public static class EnvHandle
             $"MIMO_API_KEY={model.MiMoApiKey}",
             "",
             "# --- Logging ---",
-            $"REQUEST_LOG={model.RequestLog.ToString().ToLower()}",
-            $"DEBUG={model.Debug.ToString().ToLower()}",
+            $"REQUEST_LOG={model.RequestLog.ToString().ToLowerInvariant()}",
+            $"DEBUG={model.Debug.ToString().ToLowerInvariant()}",
             "",
-            "# --- Compression (off/lite/caveman/rtk/ultra/delta/stacked/aggressive/standard) ---",
+            "# --- Compression (off/lite) ---",
             $"COMPRESSION_LEVEL={model.CompressionLevel}",
             "",
             "# --- Concurrency ---",
@@ -133,7 +133,7 @@ public static class EnvHandle
             $"REQUEST_TIMEOUT_MS={model.RequestTimeoutMs}",
             "",
             "# --- Tool Output ---",
-            $"TRUNCATE_TOOL_OUTPUT={model.TruncateToolOutput.ToString().ToLower()}",
+            $"TRUNCATE_TOOL_OUTPUT={model.TruncateToolOutput.ToString().ToLowerInvariant()}",
             $"MAX_TOOL_OUTPUT_CHARS={model.MaxToolOutputChars}",
             "",
             "# --- Context ---",
@@ -141,10 +141,10 @@ public static class EnvHandle
             "# MESSAGES_PAGING=0",
             "",
             "# --- Model Capabilities ---",
-            $"DEFAULT_TEMPERATURE={model.DefaultTemperature}",
+            $"DEFAULT_TEMPERATURE={model.DefaultTemperature?.ToString(CultureInfo.InvariantCulture)}",
             "",
             "# --- Session Keepalive ---",
-            $"SESSION_KEEPALIVE_ENABLED={model.SessionKeepaliveEnabled.ToString().ToLower()}",
+            $"SESSION_KEEPALIVE_ENABLED={model.SessionKeepaliveEnabled.ToString().ToLowerInvariant()}",
             $"SESSION_KEEPALIVE_INTERVAL_MS={model.SessionKeepaliveIntervalMs}",
             $"SESSION_KEEPALIVE_IDLE_TIMEOUT_MS={model.SessionKeepaliveIdleTimeoutMs}",
             "",
@@ -152,7 +152,7 @@ public static class EnvHandle
             $"SNET_LANGUAGE={model.SnetLanguage}",
             "",
             "# --- Advanced (JS-side config, not exposed in WPF UI) ---",
-            $"FORCE_ALL_CAPABILITIES={model.ForceAllCapabilities.ToString().ToLower()}",
+            $"FORCE_ALL_CAPABILITIES={model.ForceAllCapabilities.ToString().ToLowerInvariant()}",
             $"MESSAGES_PAGING={model.MessagesPaging}",
             $"RETRY_BASE_DELAY_MS={model.RetryBaseDelayMs}",
             $"MAX_REQUEST_BODY_BYTES={model.MaxRequestBodyBytes}",
@@ -161,7 +161,7 @@ public static class EnvHandle
             "",
             // Preserve any extra keys that aren't part of the model
         };
-        lines.AddRange(model.ExtraKeys.Select(kv => $"{kv.Key}={kv.Value}"));
+        lines.AddRange(model.ExtraKeys.Where(kv => !kv.Key.Equals("DEFAULT_MODEL", StringComparison.OrdinalIgnoreCase)).Select(kv => $"{kv.Key}={kv.Value}"));
 
         File.WriteAllText(path, string.Join("\n", lines));
     }
@@ -172,16 +172,11 @@ public static class EnvHandle
 
     /// <summary>
     /// 获取服务端口读取优先查找的 .env 路径（不影响 Load/Save 的主路径）
-    /// 如果 .dist 目录存在（已构建）则优先 .dist/.env，否则 script/.env
+    /// 使用实际启动入口旁的 .env；未完成的 .dist 目录不改变启动配置
     /// </summary>
     public static string GetEnvPath()
     {
-        var baseDir = AppContext.BaseDirectory;
-        var distDir = Path.Combine(baseDir, "script", ".dist");
-        var distEnv = Path.Combine(distDir, ".env");
-        var scriptEnv = Path.Combine(baseDir, "script", ".env");
-        // 检查目录而非文件：构建后 .dist 目录已存在但 .env 可能尚未创建
-        return Directory.Exists(distDir) ? distEnv : scriptEnv;
+        return Path.Combine(Path.GetDirectoryName(App.StartPath)!, ".env");
     }
 
     #endregion
@@ -192,13 +187,13 @@ public static class EnvHandle
     /// 从字典中读取字符串值，不存在或为空时返回默认值
     /// </summary>
     private static string GetString(Dictionary<string, string> map, string key, string defaultValue)
-        => map.TryGetValue(key, out var v) && !string.IsNullOrEmpty(v) ? v : defaultValue;
+        => map.Remove(key, out var v) && !string.IsNullOrEmpty(v) ? v : defaultValue;
 
     /// <summary>
     /// 从字典中读取整数值，不存在或解析失败时返回默认值
     /// </summary>
     private static int GetInt(Dictionary<string, string> map, string key, int defaultValue)
-        => map.TryGetValue(key, out var v) && int.TryParse(v, out var n) ? n : defaultValue;
+        => map.Remove(key, out var v) && int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? n : defaultValue;
 
     /// <summary>
     /// 从字典中读取布尔值，支持多种格式：true/false、1/0、yes/no、on/off、y/n
@@ -206,7 +201,7 @@ public static class EnvHandle
     /// </summary>
     private static bool GetBool(Dictionary<string, string> map, string key, bool defaultValue)
     {
-        if (!map.TryGetValue(key, out var v)) return defaultValue;
+        if (!map.Remove(key, out var v)) return defaultValue;
         return v.ToLowerInvariant() switch
         {
             "true" or "1" or "yes" or "on" or "y" => true,
@@ -220,8 +215,9 @@ public static class EnvHandle
     /// </summary>
     private static double? GetDouble(Dictionary<string, string> map, string key, double? defaultValue)
     {
-        if (!map.TryGetValue(key, out var v) || string.IsNullOrEmpty(v)) return defaultValue;
-        return double.TryParse(v, out var n) ? n : defaultValue;
+        if (!map.Remove(key, out var v)) return defaultValue;
+        if (string.IsNullOrEmpty(v)) return null;
+        return double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out var n) ? n : defaultValue;
     }
 
     #endregion

@@ -97,7 +97,7 @@ namespace Snet.CopilotProxy {
         }
         
         /// <summary>
-        ///   查找类似 [ Error ] 未检测到 Node.js，请前往 https://nodejs.org/zh-cn/download 下载安装后重启应用 的本地化字符串。
+        ///   查找类似 [ Error ] 未检测到 Bun 或 Node.js，请安装 https://bun.sh 或 https://nodejs.org 后重启应用 的本地化字符串。
         /// </summary>
         internal static string Error_NodeJsNotFound {
             get {
@@ -268,7 +268,7 @@ namespace Snet.CopilotProxy {
         }
         
         /// <summary>
-        ///   查找类似 [ Info ] Node.js {0} 的本地化字符串。
+        ///   查找类似 [ Info ] Runtime: {0} 的本地化字符串。
         /// </summary>
         internal static string Info_NodeJs {
             get {

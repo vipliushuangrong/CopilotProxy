@@ -60,7 +60,7 @@ namespace Snet.CopilotProxy
                 if (File.Exists(EnvHandle.GetEnvPath()))
                 {
                     SettingsIsEnabled = true;
-                    StartIsEnabled = Directory.Exists(App.DistPath);
+                    StartIsEnabled = File.Exists(App.StartPath);
                     BuildIsEnabled = !StartIsEnabled;
                     ReBuildIsEnabled = Directory.Exists(App.DistPath);
                 }
@@ -130,9 +130,9 @@ namespace Snet.CopilotProxy
 
         private UiMessageHandler uiMessage = UiMessageHandler.Instance("Snet");
         private CancellationTokenSource? _buildCts;
-        private CancellationTokenSource? _startCts;
-        private System.Diagnostics.Process? _runningProcess;
-        private System.Diagnostics.Process? _buildProcess;
+        private Task<int>? _buildTask;
+        private OwnedProxyProcess? _service;
+        private Task? _serviceTask;
 
         #endregion
 
@@ -156,34 +156,35 @@ namespace Snet.CopilotProxy
 
         private async Task CheckNodeJsAsync()
         {
-            try
+            foreach (var runtime in new[] { "bun", "node" })
             {
-                var psi = new System.Diagnostics.ProcessStartInfo("node", "--version")
+                try
                 {
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                };
-                using var process = System.Diagnostics.Process.Start(psi);
-                if (process == null)
-                {
-                    await ShowAsync(App.LanguageOperate.GetLanguageValue("Error_NodeJsNotFound"));
+                    var psi = new System.Diagnostics.ProcessStartInfo(runtime, "--version")
+                    {
+                        UseShellExecute = false, CreateNoWindow = true,
+                        RedirectStandardOutput = true, RedirectStandardError = true,
+                    };
+                    using var process = System.Diagnostics.Process.Start(psi);
+                    if (process == null) continue;
+                    var stdout = process.StandardOutput.ReadToEndAsync();
+                    var stderr = process.StandardError.ReadToEndAsync();
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    try { await process.WaitForExitAsync(timeout.Token); }
+                    catch (OperationCanceledException)
+                    {
+                        process.Kill(entireProcessTree: true);
+                        await process.WaitForExitAsync();
+                    }
+                    await stderr;
+                    var version = (await stdout).Trim();
+                    if (process.ExitCode != 0) continue;
+                    await ShowAsync(string.Format(App.LanguageOperate.GetLanguageValue("Info_NodeJs")!, $"{runtime} {version}"));
                     return;
                 }
-                var version = (await process.StandardOutput.ReadToEndAsync()).Trim();
-                await process.WaitForExitAsync();
-                if (process.ExitCode != 0)
-                {
-                    await ShowAsync(App.LanguageOperate.GetLanguageValue("Error_NodeJsNotFound"));
-                    return;
-                }
-                await ShowAsync(string.Format(App.LanguageOperate.GetLanguageValue("Info_NodeJs"), version));
+                catch (System.ComponentModel.Win32Exception) { }
             }
-            catch
-            {
-                await ShowAsync(App.LanguageOperate.GetLanguageValue("Error_NodeJsNotFound"));
-            }
+            await ShowAsync(App.LanguageOperate.GetLanguageValue("Error_NodeJsNotFound")!);
         }
 
         #endregion
@@ -195,6 +196,7 @@ namespace Snet.CopilotProxy
 
         public async Task BuildAsync()
         {
+            if (_buildCts != null || _service != null) return;
             if (!File.Exists(App.BuildPath))
             {
                 await ShowAsync(App.LanguageOperate.GetLanguageValue("Error_BuildScriptNotFound"));
@@ -203,38 +205,48 @@ namespace Snet.CopilotProxy
 
             BuildIsEnabled = false;
             ReBuildIsEnabled = false;
+            StartIsEnabled = false;
+            SettingsIsEnabled = false;
             StopIsEnabled = true;
-            await ShowAsync(App.LanguageOperate.GetLanguageValue("Info_BuildStarting"));
-            await ShowAsync($"[ Console ] {App.BuildPath}");
-
-            var currentEnv = EnvHandle.Load();
-            EnvHandle.Save(currentEnv);
-
-            var cts = new CancellationTokenSource();
+            using var cts = new CancellationTokenSource();
             _buildCts = cts;
-
-            var exitCode = await CmdHandle.RunAsync(App.BuildPath, msg =>
+            try
             {
-                Application.Current.Dispatcher.BeginInvoke(() => _ = ShowAsync(msg));
-            }, cts.Token, p => _buildProcess = p);
-
-            await ShowAsync(exitCode == 0 ? App.LanguageOperate.GetLanguageValue("Info_BuildCompleted") : string.Format(App.LanguageOperate.GetLanguageValue("Error_BuildFailed"), exitCode));
-
-            if (exitCode == 0 && Directory.Exists(App.DistPath))
-            {
-                var distEnvPath = Path.Combine(App.DistPath, ".env");
-                if (!File.Exists(distEnvPath))
-                    await ShowAsync(App.LanguageOperate.GetLanguageValue("Info_DistNoConfig"));
-                EnvHandle.SaveTo(currentEnv, distEnvPath);
-                await ShowAsync(App.LanguageOperate.GetLanguageValue("Info_ConfigSynced"));
-                SettingsIsEnabled = true;
-                StartIsEnabled = true;
-                ReBuildIsEnabled = true;
+                await ShowAsync(App.LanguageOperate.GetLanguageValue("Info_BuildStarting"));
+                await ShowAsync($"[ Console ] {App.BuildPath}");
+                var currentEnv = EnvHandle.Load();
+                EnvHandle.Save(currentEnv);
+                _buildTask = CmdHandle.RunAsync(App.BuildPath, QueueOutput, cts.Token);
+                var exitCode = await _buildTask;
+                if (!cts.IsCancellationRequested)
+                    await ShowAsync(exitCode == 0 ? App.LanguageOperate.GetLanguageValue("Info_BuildCompleted") : string.Format(App.LanguageOperate.GetLanguageValue("Error_BuildFailed"), exitCode));
+                if (exitCode == 0 && !cts.IsCancellationRequested && Directory.Exists(App.DistPath))
+                {
+                    EnvHandle.SaveTo(currentEnv, Path.Combine(App.DistPath, ".env"));
+                    await ShowAsync(App.LanguageOperate.GetLanguageValue("Info_ConfigSynced"));
+                }
             }
+            catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+            catch (Exception ex) { await ShowAsync($"[Error] {ex.Message}"); }
+            finally
+            {
+                _buildTask = null;
+                _buildCts = null;
+                RestoreIdleState();
+            }
+        }
+
+        private void QueueOutput(string message) =>
+            Application.Current?.Dispatcher.BeginInvoke(() => _ = ShowAsync(message));
+
+        private void RestoreIdleState()
+        {
+            SettingsIsEnabled = true;
+            BuildIsEnabled = true;
+            StartIsEnabled = File.Exists(App.StartPath);
             StopIsEnabled = false;
-            BuildIsEnabled = false;
+            RestartIsEnabled = false;
             ReBuildIsEnabled = Directory.Exists(App.DistPath);
-            _buildCts = null;
         }
 
         public IAsyncRelayCommand ReBuild => p_ReBuild ??= new AsyncRelayCommand(ReBuildAsync);
@@ -286,9 +298,7 @@ namespace Snet.CopilotProxy
 
         public async Task SettingsAsync()
         {
-            var config = File.Exists(EnvHandle.GetEnvPath())
-                ? EnvHandle.Load()
-                : new EnvConfigModel();
+            var config = EnvHandle.Load();
             App.Param.SetBasics(config);
             if ((await DialogHost.Show(App.Param, App.DialogHostTag)).ToBool())
             {
@@ -318,61 +328,48 @@ namespace Snet.CopilotProxy
 
         public async Task StartAsync()
         {
+            if (_service != null || _buildCts != null) return;
             if (!File.Exists(App.StartPath))
             {
                 await ShowAsync(App.LanguageOperate.GetLanguageValue("Error_StartScriptNotFound"));
                 return;
             }
 
+            var path = App.StartPath;
+            var config = EnvHandle.LoadFrom(Path.Combine(Path.GetDirectoryName(path)!, ".env"));
+            var host = config.ServerHost is "0.0.0.0" or "::" ? "127.0.0.1" : config.ServerHost;
+            var service = new OwnedProxyProcess(new UriBuilder("http", host, config.ServerPort).Uri);
+            _service = service;
             StartIsEnabled = false;
+            BuildIsEnabled = false;
+            ReBuildIsEnabled = false;
             StopIsEnabled = true;
             RestartIsEnabled = true;
             await ShowAsync(App.LanguageOperate.GetLanguageValue("Info_ServiceStarting"));
-
-            var cts = new CancellationTokenSource();
-            _startCts = cts;
-
             var lang = LanguageHandler.GetLanguage() == Model.@enum.LanguageType.en ? "en" : "zh";
-            _ = CmdHandle.RunAsync(App.StartPath, msg =>
-            {
-                Application.Current.Dispatcher.BeginInvoke(() => _ = ShowAsync(msg));
-            }, cts.Token, p => _runningProcess = p, "--plain", new Dictionary<string, string> { ["SNET_PLAIN"] = "1", ["SNET_LANGUAGE"] = lang },
-            onExit: code =>
-            {
-                _ = ShowAsync($"[Error] 代理服务异常退出 (退出码 {code})");
-                Application.Current.Dispatcher.Invoke(() =>
-                {
-                    StartIsEnabled = true;
-                    StopIsEnabled = false;
-                    RestartIsEnabled = true;
-                });
-            });
-
-            // 等待服务就绪后同步语言（重试最多 10 次，每次间隔递增）
-            _ = SyncLanguageWhenReadyAsync(LanguageHandler.GetLanguage(), cts.Token);
+            var completion = service.Start(path, QueueOutput, "--plain",
+                new Dictionary<string, string> { ["SNET_PLAIN"] = "1", ["SNET_LANGUAGE"] = lang });
+            _serviceTask = ObserveServiceAsync(service, completion);
         }
 
-        /// <summary>
-        /// 轮询等待脚本服务启动完成后同步语言设置
-        /// </summary>
-        private static async Task SyncLanguageWhenReadyAsync(Model.@enum.LanguageType language, CancellationToken ct)
+        private async Task ObserveServiceAsync(OwnedProxyProcess service, Task<int> completion)
         {
-            for (var i = 0; i < 10; i++)
+            try
             {
-                await Task.Delay(1000 + i * 500, ct);
-                try
+                var code = await completion;
+                if (!service.Token.IsCancellationRequested)
+                    await ShowAsync(code == 0 ? App.LanguageOperate.GetLanguageValue("Info_ServiceStopped")! : $"[Error] Proxy exited ({code})");
+            }
+            catch (Exception ex) { await ShowAsync($"[Error] {ex.Message}"); }
+            finally
+            {
+                try { await service.DisposeAsync(); }
+                catch (Exception ex) { await ShowAsync($"[Error] {ex.Message}"); }
+                if (ReferenceEquals(_service, service))
                 {
-                    var port = 11434;
-                    try { port = EnvHandle.Load().ServerPort; } catch { }
-                    using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
-                    var resp = await http.GetAsync($"http://127.0.0.1:{port}/health", ct);
-                    if (resp.IsSuccessStatusCode)
-                    {
-                        await SyncLanguageToScriptAsync(language);
-                        return;
-                    }
+                    _service = null;
+                    RestoreIdleState();
                 }
-                catch { }
             }
         }
 
@@ -383,40 +380,28 @@ namespace Snet.CopilotProxy
         public IAsyncRelayCommand Stop => p_Stop ??= new AsyncRelayCommand(StopAsync);
         private IAsyncRelayCommand? p_Stop;
 
-        /// <summary>Exit-time shutdown: cancel CTS + kill process, no UI msgs</summary>
-        public void Shutdown()
+        /// <summary>Cancel and await only children started by this window; no listener probing grants ownership.</summary>
+        public async Task ShutdownAsync()
         {
             _buildCts?.Cancel();
-            _startCts?.Cancel();
-            KillRunningProcess();
+            var build = _buildTask;
+            var service = _service;
+            var tasks = new List<Task>();
+            if (build != null) tasks.Add(build);
+            if (service != null) tasks.Add(service.StopAsync());
+            await Task.WhenAll(tasks).ConfigureAwait(false);
         }
 
         public async Task StopAsync()
         {
-            _buildCts?.Cancel();
-            _startCts?.Cancel();
-            _buildProcess?.Dispose();
-            _buildProcess = null;
-
-            await ShowAsync(App.LanguageOperate.GetLanguageValue("Info_ServiceStopping"));
-
-            var port = EnvHandle.Load().ServerPort;
             try
             {
-                using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
-                await http.GetAsync($"http://127.0.0.1:{port}/stop");
+                await ShowAsync(App.LanguageOperate.GetLanguageValue("Info_ServiceStopping"));
+                await ShutdownAsync();
+                if (_serviceTask != null) await _serviceTask;
                 await ShowAsync(App.LanguageOperate.GetLanguageValue("Info_ServiceStopped"));
             }
-            catch
-            {
-                KillRunningProcess();
-            }
-
-            StopIsEnabled = false;
-            RestartIsEnabled = false;
-            ReBuildIsEnabled = Directory.Exists(App.DistPath);
-            StartIsEnabled = Directory.Exists(App.DistPath);
-            BuildIsEnabled = true;
+            finally { RestoreIdleState(); }
         }
 
         #endregion
@@ -442,35 +427,6 @@ namespace Snet.CopilotProxy
 
         #endregion
 
-        #region 进程管理
-
-        private void KillRunningProcess()
-        {
-            try
-            {
-                if (_runningProcess is { HasExited: false })
-                {
-                    _runningProcess.Kill(entireProcessTree: true);
-                    _ = ShowAsync(App.LanguageOperate.GetLanguageValue("Info_ProcessTerminated"));
-                }
-                else
-                {
-                    _ = ShowAsync(App.LanguageOperate.GetLanguageValue("Error_StopFailedManual"));
-                }
-            }
-            catch (Exception ex)
-            {
-                _ = ShowAsync(string.Format(App.LanguageOperate.GetLanguageValue("Error_StopFailed"), ex.Message));
-            }
-            finally
-            {
-                _runningProcess?.Dispose();
-                _runningProcess = null;
-            }
-        }
-
-        #endregion
-
         #region 清空日志
 
         public IAsyncRelayCommand Clear => p_Clear ??= new AsyncRelayCommand(ClearAsync);
@@ -489,21 +445,17 @@ namespace Snet.CopilotProxy
         /// 将 WPF 语言切换同步到脚本服务，使脚本日志也跟随语言设置
         /// </summary>
         /// <param name="languageType">WPF 语言类型（zh / en）</param>
-        private static async Task SyncLanguageToScriptAsync(Model.@enum.LanguageType languageType)
+        private async Task SyncLanguageToScriptAsync(Model.@enum.LanguageType languageType)
         {
+            var service = _service;
+            if (service?.Completion is not { IsCompleted: false }) return;
             try
             {
                 var lang = languageType == Model.@enum.LanguageType.en ? "en" : "zh";
-                var port = 11434;
-                try { port = EnvHandle.Load().ServerPort; } catch { }
-                using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
-                var content = new StringContent($"{{\"language\":\"{lang}\"}}", System.Text.Encoding.UTF8, "application/json");
-                await http.PostAsync($"http://127.0.0.1:{port}/api/language", content);
+                await service.SetLanguageAsync(lang);
             }
-            catch
-            {
-                // 脚本可能未启动，忽略同步失败
-            }
+            catch (HttpRequestException) { }
+            catch (OperationCanceledException) { }
         }
 
         #endregion
@@ -565,15 +517,15 @@ namespace Snet.CopilotProxy
         /// 关闭应用程序，设置强制关闭标志后执行退出
         /// </summary>
         /// <returns>已完成的任务</returns>
-        private Task CloseAsync()
+        private async Task CloseAsync()
         {
             // 设置强制关闭标志，避免 OnClosing 拦截
             if (Application.Current.MainWindow is MainWindow mainWindow)
             {
                 mainWindow.IsForceClose = true;
             }
+            await ShutdownAsync();
             Application.Current.Shutdown();
-            return Task.CompletedTask;
         }
 
         /// <summary>

@@ -92,10 +92,10 @@
     <value>[ Error ] Initialization failed: {0}</value>
   </data>
   <data name="Info_NodeJs" xml:space="preserve">
-    <value>[ Info ] Node.js {0}</value>
+    <value>[ Info ] Runtime: {0}</value>
   </data>
   <data name="Error_NodeJsNotFound" xml:space="preserve">
-    <value>[ Error ] Node.js not detected. Please download and install from https://nodejs.org/en/download and restart the application</value>
+    <value>[ Error ] Neither Bun nor Node.js was detected. Install https://bun.sh or https://nodejs.org and restart the application</value>
   </data>
   <data name="Error_BuildScriptNotFound" xml:space="preserve">
     <value>[ Error ] Build script not found. Please configure the environment first</value>

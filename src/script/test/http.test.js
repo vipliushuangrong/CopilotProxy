@@ -7,6 +7,7 @@ import { serve } from "@hono/node-server";
 import { createApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { createModelRegistry } from "../src/model-registry.js";
+import { supplementCapabilities } from "../src/capability-profiles.js";
 import { createProviderTransport } from "../src/provider-transport.js";
 import { ConcurrencyQueue } from "../src/concurrency.js";
 import { createReasoningStore } from "../src/reasoning-cache.js";
@@ -477,4 +478,54 @@ test("API effort restrictions cannot become positive binary compatibility aliase
       assert.equal(upstream.calls[0].reasoning_effort, "none");
     }
   }
+});
+
+test("documented additional MiMo image profiles surface through discovery and preserve native/OpenAI image inputs", async t => {
+  const ids = ["mimo-v2.6-pro-ultraspeed", "mimo-v2.5"];
+  const upstream = await upstreamFixture((_, res) => jsonReply(res), [...ids, "future-image-model"].map(id => ({ id })));
+  t.after(upstream.close);
+  const f = await fixture(t, undefined, { deepseekApiKey: "", mimoApiKey: "fixture-mimo", baseUrlMiMo: upstream.url });
+  const tags = await (await fetch(f.url + "/api/tags")).json();
+  assert.deepEqual(tags.models.map(model => model.model), [...ids, "future-image-model"].map(id => "mimo/" + id));
+  const listed = await (await fetch(f.url + "/v1/models")).json();
+  for (const id of ids) {
+    const model = "mimo/" + id;
+    const show = await (await f.post("/api/show", { model })).json();
+    assert.ok(show.capabilities.includes("vision"), id);
+    assert.ok(listed.data.find(item => item.id === model).capabilities.includes("vision"), id);
+    assert.equal(show.model_info["copilotproxy.context_length"], undefined);
+    assert.equal(show.model_info["general.max_output_tokens"], undefined);
+    assert.deepEqual(supplementCapabilities(f.registry.resolve(model)).inputModalities, ["text", "image"]);
+    const png = "iVBORw0KGgo=";
+    assert.equal((await f.post("/api/chat", { model, stream: false, messages: [{ role: "user", content: "inspect", images: [png] }] })).status, 200);
+    assert.equal(upstream.calls.at(-1).model, id);
+    assert.deepEqual(upstream.calls.at(-1).messages[0].content, [
+      { type: "text", text: "inspect" }, { type: "image_url", image_url: { url: "data:image/png;base64," + png } },
+    ]);
+    const content = [{ type: "text", text: "inspect URL" }, { type: "image_url", image_url: { url: "https://example.invalid/image.png", detail: "high" } }];
+    assert.equal((await f.post("/v1/chat/completions", { model, messages: [{ role: "user", content }] })).status, 200);
+    assert.equal(upstream.calls.at(-1).model, id);
+    assert.deepEqual(upstream.calls.at(-1).messages[0].content, content);
+  }
+  const future = await (await f.post("/api/show", { model: "mimo/future-image-model" })).json();
+  assert.ok(!future.capabilities.includes("vision"));
+  assert.equal(supplementCapabilities(f.registry.resolve("mimo/future-image-model")).inputModalities, null);
+});
+
+test("additional MiMo image supplements keep explicit API nonvision and text-only restrictions", async t => {
+  const upstream = await upstreamFixture((_, res) => jsonReply(res), [
+    { id: "mimo-v2.6-pro-ultraspeed", capabilities: { vision: false } },
+    { id: "mimo-v2.5", input_modalities: ["text"] },
+  ]);
+  t.after(upstream.close);
+  const f = await fixture(t, undefined, { deepseekApiKey: "", mimoApiKey: "fixture-mimo", baseUrlMiMo: upstream.url });
+  for (const id of ["mimo-v2.6-pro-ultraspeed", "mimo-v2.5"]) {
+    const model = "mimo/" + id;
+    const show = await (await f.post("/api/show", { model })).json();
+    assert.ok(!show.capabilities.includes("vision"));
+    assert.equal(supplementCapabilities(f.registry.resolve(model)).capabilities.vision, false);
+    assert.equal((await f.post("/api/chat", { model, messages: [{ role: "user", content: "inspect", images: ["iVBORw0KGgo="] }] })).status, 400);
+  }
+  assert.deepEqual(supplementCapabilities(f.registry.resolve("mimo/mimo-v2.5")).inputModalities, ["text"]);
+  assert.equal(upstream.calls.length, 0);
 });

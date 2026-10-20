@@ -2,6 +2,8 @@
 // from /models; a missing profile never removes a future ID or invents limits.
 // MiMo table updated 2026-10-08: https://mimo.mi.com/docs/quick-start/model
 // Exact cloud limits/vision: https://mimo.mi.com/docs/en-US/tokenplan/integration/openclaw
+// Additional image IDs, guide updated 2026-09-22:
+// https://mimo.mi.com/docs/en-US/quick-start/usage-guide/multimodal-understanding/image-understanding
 // Binary thinking default: https://mimo.mi.com/docs/en-US/api/chat
 // Speech roles: https://mimo.mi.com/docs/en-US/news/previous-news/v2.5-tts-release
 // DeepSeek tools: https://api-docs.deepseek.com/api/create-chat-completion/
@@ -11,6 +13,10 @@ for (const id of ["mimo-v2.6-pro", "mimo-v2.6-flash", "mimo-v2.6-pro-ultraspeed"
 }
 for (const id of ["mimo-v2.6-pro", "mimo-v2.6-flash"]) Object.assign(profiles.get("mimo/" + id), {
   contextLength: 1048576, maxOutputTokens: 131072, inputModalities: ["text", "image"], outputModalities: ["text"],
+  capabilities: { ...profiles.get("mimo/" + id).capabilities, vision: true },
+});
+for (const id of ["mimo-v2.6-pro-ultraspeed", "mimo-v2.5"]) Object.assign(profiles.get("mimo/" + id), {
+  inputModalities: ["text", "image"],
   capabilities: { ...profiles.get("mimo/" + id).capabilities, vision: true },
 });
 for (const id of ["mimo-v2.5-asr", "mimo-v2.5-tts", "mimo-v2.5-tts-voiceclone", "mimo-v2.5-tts-voicedesign"]) {

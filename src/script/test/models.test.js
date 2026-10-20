@@ -91,6 +91,26 @@ test("accepts richer capability metadata without asserting unsupported roles or 
   assert.deepEqual(model.capabilities, { chat: false, completion: true, tools: false, vision: false, thinking: true });
 });
 
+test("normalizes valid context_length metadata with context_window taking precedence", async () => {
+  const { registry, replies } = setup();
+  replies.deepseek = [
+    { id: "length-only", context_length: 8192 },
+    { id: "both", context_window: 16384, context_length: 8192 },
+    { id: "invalid-window", context_window: 0, context_length: 4096 },
+    { id: "fractional-window", context_window: 1.5, context_length: 2048 },
+    { id: "invalid-length", context_length: -1 },
+    { id: "fractional-length", context_length: 2.5 },
+    { id: "string-length", context_length: "8192" },
+    { id: "unsafe-length", context_length: 9007199254740992 },
+    { id: "missing" },
+  ];
+  const models = (await registry.list()).filter(model => model.provider === "deepseek");
+  assert.deepEqual(models.map(model => [model.apiModel, model.contextLength]), [
+    ["length-only", 8192], ["both", 16384], ["invalid-window", 4096], ["fractional-window", 2048],
+    ["invalid-length", null], ["fractional-length", null], ["string-length", null], ["unsafe-length", null], ["missing", null],
+  ]);
+});
+
 test("deduplicates repeated IDs and rejects ambiguous name and raw-ID aliases", async () => {
   const { registry, replies } = setup();
   replies.deepseek = [{ id: "same", name: "Shared" }, { id: "same", name: "Shared" }, { id: "other", name: "Shared" }];
@@ -111,6 +131,16 @@ test("exact discovered IDs take precedence over the compatibility latest suffix"
   assert.equal(registry.resolve("ds/x:latest:latest").apiModel, "x:latest");
   assert.equal(registry.resolve("ds/x:other").apiModel, "x:other");
   assert.equal(registry.resolve("ds/x:missing"), null);
+});
+
+test("canonical latest aliases win over other models' colliding display names", async () => {
+  const { registry, replies } = setup();
+  replies.deepseek = [{ id: "x", name: "Shared" }];
+  replies.mimo = [{ id: "y", name: "ds/x" }, { id: "z", name: "Shared" }];
+  await registry.list();
+  assert.equal(registry.resolve("ds/x").apiModel, "x");
+  assert.equal(registry.resolve("ds/x:latest")?.apiModel, "x");
+  assert.equal(registry.resolve("Shared:latest"), null);
 });
 
 test("missing keys disable only that provider without fetching", async () => {
@@ -156,6 +186,67 @@ test("keeps only the failed provider stale and expires its last success at one h
   assert.equal(calls.length, 4);
 });
 
+for (const code of [503, 401, 403]) test(`${code} backs off ordinary lists for five seconds while explicit refresh bypasses the cooldown`, async () => {
+  const { registry, replies, calls, tick } = setup();
+  await registry.list();
+  replies.deepseek = replies.mimo = () => new Response("fixture failure", { status: code });
+  await registry.refresh();
+  const expectedIds = code === 503 ? ["ds/future:version", "mimo/mimo-next"] : [];
+  assert.deepEqual((await registry.list()).map(model => model.id), expectedIds);
+  await registry.list();
+  assert.equal(calls.length, 4);
+  assert.equal(registry.status().providers.deepseek.state, code === 503 ? "stale" : "error");
+  assert.equal(registry.status().providers.mimo.state, code === 503 ? "stale" : "error");
+  tick(4999);
+  await registry.list();
+  assert.equal(calls.length, 4);
+  await registry.refresh();
+  assert.equal(calls.length, 6);
+  tick(5000);
+  await registry.list();
+  assert.equal(calls.length, 6);
+  replies.deepseek = [{ id: "recovered-ds" }];
+  replies.mimo = [{ id: "recovered-mimo" }];
+  tick(9999);
+  assert.deepEqual((await registry.list()).map(model => [model.id, model.stale]), [["ds/recovered-ds", false], ["mimo/recovered-mimo", false]]);
+  assert.equal(calls.length, 8);
+  await registry.list();
+  assert.equal(calls.length, 8);
+  assert.equal(registry.status().providers.deepseek.error, null);
+  assert.equal(registry.status().providers.mimo.error, null);
+});
+
+test("an initially failing catalog backs off without a previous successful result", async () => {
+  const { registry, replies, calls, tick } = setup();
+  replies.deepseek = replies.mimo = () => new Response("unavailable", { status: 503 });
+  assert.deepEqual(await registry.list(), []);
+  await registry.list();
+  assert.equal(calls.length, 2);
+  tick(5000);
+  await registry.list();
+  assert.equal(calls.length, 4);
+});
+
+test("credential and endpoint rotations bypass only their provider's failure cooldown", async () => {
+  const { registry, replies, config, calls } = setup();
+  await registry.list();
+  replies.deepseek = replies.mimo = new Error("offline");
+  await registry.refresh();
+  config.deepseekApiKey = "rotated-fixture";
+  assert.equal(registry.resolve("Future"), null);
+  assert.ok(registry.resolve("Next"));
+  replies.deepseek = [{ id: "rotated-ds" }];
+  assert.deepEqual((await registry.list()).map(model => model.id), ["ds/rotated-ds", "mimo/mimo-next"]);
+  assert.equal(calls.length, 5);
+  assert.equal(calls.at(-1).authorization, "Bearer rotated-fixture");
+  config.baseUrlMiMo = "https://mimo-changed.test/v1";
+  assert.equal(registry.resolve("Next"), null);
+  replies.mimo = [{ id: "rotated-mimo" }];
+  assert.deepEqual((await registry.list()).map(model => model.id), ["ds/rotated-ds", "mimo/rotated-mimo"]);
+  assert.equal(calls.length, 6);
+  assert.equal(calls.at(-1).url, "https://mimo-changed.test/v1/models");
+});
+
 for (const code of [401, 403]) test(`${code} immediately invalidates previous success without affecting the other provider`, async () => {
   const { registry, replies } = setup();
   await registry.list();
@@ -180,7 +271,7 @@ test("credential or endpoint changes synchronously invalidate only their old cat
   config.baseUrlMiMo = "https://mimo-changed.test/v1";
   assert.equal(registry.resolve("Next"), null);
   await registry.list();
-  assert.equal(calls.length, 5);
+  assert.equal(calls.length, 4);
   assert.equal(calls.at(-1).url, "https://mimo-changed.test/v1/models");
 });
 

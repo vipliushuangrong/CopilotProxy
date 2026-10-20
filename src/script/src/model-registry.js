@@ -22,6 +22,7 @@ const providers = [
   { name: "deepseek", prefix: "ds", base: "baseUrlDeepSeek", key: "deepseekApiKey" },
   { name: "mimo", prefix: "mimo", base: "baseUrlMiMo", key: "mimoApiKey" },
 ];
+const FAILURE_COOLDOWN_MS = 5000;
 const strings = value => Array.isArray(value) && value.every(v => typeof v === "string") ? Object.freeze([...value]) : null;
 const limit = value => Number.isSafeInteger(value) && value > 0 ? value : null;
 const boolean = value => typeof value === "boolean" ? value : null;
@@ -33,7 +34,7 @@ function describe(model, provider, fetchedAt) {
   return Object.freeze({
     id: `${provider.prefix}/${model.id}`, model: `${provider.prefix}/${model.id}`, apiModel: model.id, provider: provider.name,
     name: typeof model.name === "string" && model.name ? model.name : model.id,
-    contextLength: limit(model.context_window), maxOutputTokens: limit(model.max_output_tokens),
+    contextLength: limit(model.context_window) ?? limit(model.context_length), maxOutputTokens: limit(model.max_output_tokens),
     inputModalities, outputModalities: strings(model.output_modalities), supportedRoles: strings(model.supported_roles),
     thinking: Object.freeze({ values, default: typeof model.effort?.default_level === "string" ? model.effort.default_level : null }),
     capabilities: Object.freeze({
@@ -57,7 +58,7 @@ export function createModelRegistry(config, { fetchImpl = fetch, now = Date.now 
       const key = config[provider.key] || "";
       const old = states.get(provider.name);
       if (!old || old.base !== base || old.key !== key) {
-        states.set(provider.name, { provider, base, key, models: [], fetchedAt: null, error: null });
+        states.set(provider.name, { provider, base, key, models: [], fetchedAt: null, error: null, retryAt: 0 });
       }
     }
   }
@@ -129,7 +130,9 @@ export function createModelRegistry(config, { fetchImpl = fetch, now = Date.now 
       if ([...states.values()].some(state => state.key && !generation.includes(state))) return list();
       return snapshot();
     }
-    const due = [...states.values()].filter(state => state.key && (force || state.fetchedAt === null || state.error !== null || now() - state.fetchedAt >= Math.min(config.modelTtlMs, config.modelStaleTtlMs)));
+    const due = [...states.values()].filter(state => state.key && (force || (now() >= state.retryAt && (
+      state.fetchedAt === null || state.error !== null || now() - state.fetchedAt >= Math.min(config.modelTtlMs, config.modelStaleTtlMs)
+    ))));
     if (due.length) {
       pendingStates = [...states.values()];
       pending = Promise.all(due.map(fetchProvider)).then(results => {
@@ -139,6 +142,7 @@ export function createModelRegistry(config, { fetchImpl = fetch, now = Date.now 
           const state = result.state;
           if (states.get(state.provider.name) !== state) continue;
           state.error = result.error;
+          state.retryAt = result.error === null ? 0 : now() + FAILURE_COOLDOWN_MS;
           if (result.models) {
             state.models = result.models;
             state.fetchedAt = result.fetchedAt;
@@ -162,7 +166,9 @@ export function createModelRegistry(config, { fetchImpl = fetch, now = Date.now 
     if (original.length) return original.length === 1 ? original[0] : null;
     if (!id.endsWith(":latest")) return null;
     const alias = id.slice(0, -7);
-    const matches = models.filter(model => model.id === alias || model.apiModel === alias || model.name === alias);
+    const canonical = models.find(model => model.id === alias);
+    if (canonical) return canonical;
+    const matches = models.filter(model => model.apiModel === alias || model.name === alias);
     return matches.length === 1 ? matches[0] : null;
   }
 

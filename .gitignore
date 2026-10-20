@@ -29,3 +29,4 @@ bld/
 
 # Environment files (contains API keys)
 .env
+.worktrees/

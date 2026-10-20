@@ -34,8 +34,11 @@ try {
             Invoke-Checked $runtimeExe @('build', '--compile', '--target=bun-windows-x64', '--env=disable', 'src/server.js', '--outfile', 'snet.exe')
         }
         $compiler = Get-Command csc.exe -ErrorAction SilentlyContinue
-        if ($compiler) { $compilerPath = $compiler.Source }
-        else { $compilerPath = "$env:SystemRoot/Microsoft.NET/Framework64/v4.0.30319/csc.exe" }
+        $compilerPath = @($compiler.Source,
+            "$env:SystemRoot/Microsoft.NET/Framework64/v4.0.30319/csc.exe",
+            "$env:SystemRoot/Microsoft.NET/Framework/v4.0.30319/csc.exe") |
+            Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+        if (-not $compilerPath) { throw 'No C# compiler found in PATH or .NET Framework directories.' }
         $assemblyInfo = "[assembly: System.Reflection.AssemblyVersion(`"$version`")]"
         [IO.File]::WriteAllText("$stage/Version.cs", $assemblyInfo)
         Invoke-Checked $compilerPath @('/nologo', '/target:exe', '/platform:anycpu', '/r:System.ServiceProcess.dll', '/out:service.exe',

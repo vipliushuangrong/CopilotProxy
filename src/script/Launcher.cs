@@ -78,12 +78,31 @@ class Launcher
             extra.Contains("--install-service") || extra.Contains("--uninstall-service"))
             throw new ArgumentException("Invalid SNET_SERVICE_ARGS.");
         if (extra.Length > 0) binary += " " + extra;
-        int code = execute(new[] { "create", ServiceName, "binPath=", binary, "start=", start,
+        string name = ServiceName;
+        int code = execute(new[] { "create", name, "binPath=", binary, "start=", start,
             "DisplayName=", Environment.GetEnvironmentVariable("SNET_SERVICE_DISPLAY") ?? "Snet Proxy" });
         if (code != 0) return code;
-        code = execute(new[] { "description", ServiceName, Environment.GetEnvironmentVariable("SNET_SERVICE_DESC") ?? "Snet Copilot Proxy" });
-        if (code != 0) return code;
-        return execute(new[] { "failure", ServiceName, "reset=", "86400", "actions=", "restart/5000/restart/10000/restart/30000" });
+        bool configured = false;
+        try
+        {
+            code = execute(new[] { "description", name, Environment.GetEnvironmentVariable("SNET_SERVICE_DESC") ?? "Snet Copilot Proxy" });
+            if (code != 0) return code;
+            code = execute(new[] { "failure", name, "reset=", "86400", "actions=", "restart/5000/restart/10000/restart/30000" });
+            configured = code == 0;
+            return code;
+        }
+        finally
+        {
+            if (!configured)
+            {
+                try
+                {
+                    int cleanup = execute(new[] { "delete", name });
+                    if (cleanup != 0) Console.Error.WriteLine("[Snet] Failed to remove newly created service " + name + " (exit " + cleanup + ").");
+                }
+                catch (Exception error) { Console.Error.WriteLine("[Snet] Failed to remove newly created service " + name + ": " + error.Message); }
+            }
+        }
     }
     static int Uninstall(Func<string[], int> execute)
     {

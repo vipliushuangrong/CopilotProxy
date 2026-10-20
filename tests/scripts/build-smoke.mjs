@@ -86,6 +86,21 @@ check("compiler failure preserves previous launcher and local configuration", ()
   assert.equal(readFileSync(join(source, ".dist", "service.exe"), "utf8"), "previous valid entry sentinel");
   assert.equal(readFileSync(join(source, ".dist", ".env"), "utf8"), "SNET_FAKE_SECRET=local-config-must-stay\n");
 });
+check("Framework compiler fallback works without Framework64 or PATH csc", () => {
+  const result = run("powershell.exe", ["-NoProfile", "-File", join(root, "tests/scripts/CompilerSelectionFixture.ps1"),
+    "-Builder", join(source, "Build.ps1"), "-Scratch", scratch]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(result.stdout.match(/^PASS:/gm)?.length, 4);
+});
+check("service install failure rolls back only a registration created by this attempt", () => {
+  const fixture = join(scratch, "service-install-fixture.exe");
+  const compile = run(csc, ["/nologo", "/target:exe", "/r:System.ServiceProcess.dll", "/main:ServiceInstallFixture",
+    "/out:" + fixture, join(source, "Launcher.cs"), join(root, "tests/scripts/ServiceInstallFixture.cs").replaceAll("/", "\\")]);
+  assert.equal(compile.status, 0, compile.stdout + compile.stderr);
+  const result = run(fixture);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(result.stdout.match(/^PASS:/gm)?.length, 7);
+});
 check("packaging rejects secret environment files even when a manifest lists them", () => {
   const value = "SNET_FAKE_SECRET=must-not-ship";
   writeFileSync(join(source, ".dist", ".env.local"), value);

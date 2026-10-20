@@ -396,3 +396,24 @@ test("officially declared none effort remains exact in native show and requests"
   assert.equal((await f.post("/api/chat", { ...request, stream: false, think: "none" })).status, 200);
   assert.deepEqual(f.upstream.calls[0].thinking, { type: "disabled" });
 });
+
+test("API effort restrictions cannot become positive binary compatibility aliases", async t => {
+  for (const [id, levels] of [["mimo-v2.6-pro", ["none"]], ["mimo-v2.6-pro", []], ["future-effort-model", null]]) {
+    const upstream = await upstreamFixture((_, res) => jsonReply(res), [{ id, capabilities: { thinking: true },
+      ...(levels === null ? {} : { effort: { supported_levels: levels, default_level: "none" } }) }]);
+    t.after(upstream.close);
+    const f = await fixture(t, undefined, { deepseekApiKey: "", mimoApiKey: "fixture-mimo", baseUrlMiMo: upstream.url });
+    for (const fields of [{ reasoning_effort: "high" }, { reasoning: { effort: "high" } }]) {
+      const response = await f.post("/v1/chat/completions", { ...request, model: "mimo/" + id, ...fields });
+      assert.equal(response.status, 400, JSON.stringify({ id, levels, fields }));
+      assert.equal(upstream.calls.length, 0, "undeclared effort must fail before upstream");
+    }
+    if (levels?.includes("none")) {
+      const show = await (await f.post("/api/show", { model: "mimo/" + id })).json();
+      assert.deepEqual(show.thinking.values, [false, true, "none"]);
+      assert.equal((await f.post("/v1/chat/completions", { ...request, model: "mimo/" + id, reasoning_effort: "none" })).status, 200);
+      assert.deepEqual(upstream.calls[0].thinking, { type: "disabled" });
+      assert.equal(upstream.calls[0].reasoning_effort, "none");
+    }
+  }
+});

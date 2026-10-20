@@ -86,7 +86,9 @@ export function normalizeRequest(body, protocol, operation, { model, sessionId }
       delete parameters.reasoning;
     }
     const levels = model.thinking.values;
-    const binary = model.capabilities.thinking === true && levels?.length && levels.every(value => ["enabled", "disabled", "off", "none"].includes(value));
+    // Only an actual enabled/disabled toggle pair supports compatibility aliases.
+    // API effort lists (including disable-only none) retain their exact limits.
+    const binary = model.capabilities.thinking === true && levels?.length === 2 && levels.includes("enabled") && levels.includes("disabled");
     if (binary && parameters.reasoning_effort !== undefined) {
       if (!["none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max"].includes(parameters.reasoning_effort)) throw invalid("Unsupported thinking effort");
       const enabled = parameters.reasoning_effort !== "none";

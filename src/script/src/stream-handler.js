@@ -1,11 +1,6 @@
 // ── Stream Handler ──
-// SSE stream simulation, tool call reconstruction, XML detection during streaming.
-// Extracted from server.js.
-//
-// Fixes applied:
-//   - XML tool call detection during streaming (prevents disconnect)
-//   - Post-stream XML extraction before [DONE] (correct finish_reason)
-//   - Finish-reason-based tool call flushing (from deepseek-v4-for-copilot core.ts)
+// Legacy stream encoding and native delta assembly. Provider parsing and
+// termination validation belong to provider-transport.js and sse-parser.js.
 
 import "./polyfill.js";
 import { normalizeToolCall } from "./tool-extractor.js";
@@ -32,7 +27,7 @@ export function addReasoningAliases(delta, reasoningText) {
 }
 
 // ── Stream simulation (non-streaming -> SSE chunks) ──
-export async function _simStream(w, base, hasTools, toolCalls, text, reasoningContent) {
+export async function _simStream(w, base, hasTools, toolCalls, text, reasoningContent, { finishReason, usage } = {}) {
   if (reasoningContent) {
     if (_displayReasoning) {
       const folded = _foldReasoningIntoContent(reasoningContent, "");
@@ -43,27 +38,14 @@ export async function _simStream(w, base, hasTools, toolCalls, text, reasoningCo
       await w({ ...base, choices: [{ index: 0, delta: dr, finish_reason: null }] });
     }
   }
+  if (text) await w({ ...base, choices: [{ index: 0, delta: { content: text }, finish_reason: null }] });
   if (hasTools) {
     for (let i = 0; i < toolCalls.length; i++) {
       const tc = toolCalls[i];
-      await w({ ...base, choices: [{ index: 0, delta: { tool_calls: [{ index: i, id: tc.id || "call_" + crypto.randomUUID().slice(0, 8), type: tc.type || "function", function: { name: tc.function.name, arguments: tc.function.arguments } }] }, finish_reason: null }] });
+      await w({ ...base, choices: [{ index: 0, delta: { tool_calls: [{ index: i, ...tc }] }, finish_reason: null }] });
     }
-    await w({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } });
-  } else {
-    const CHUNK_SIZE_THRESHOLD = 200; // flush buffer when approaching this char count
-    const lines = (text || "").split("\n");
-    let buffer = "";
-    for (const line of lines) {
-      if (buffer.length + line.length + 1 > CHUNK_SIZE_THRESHOLD && buffer) {
-        await w({ ...base, choices: [{ index: 0, delta: { content: buffer + "\n" }, finish_reason: null }] });
-        buffer = line;
-      } else {
-        buffer += (buffer ? "\n" : "") + line;
-      }
-    }
-    if (buffer) await w({ ...base, choices: [{ index: 0, delta: { content: buffer }, finish_reason: null }] });
-    await w({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } });
   }
+  await w({ ...base, choices: [{ index: 0, delta: {}, finish_reason: finishReason ?? (hasTools ? "tool_calls" : "stop") }], ...(usage !== undefined ? { usage } : {}) });
 }
 
 // ── Reconstruct tool calls from stream deltas ──
@@ -74,25 +56,25 @@ export function reconstructToolCalls(deltas) {
 
   for (const d of deltas) {
     if (d.content) fullText += d.content;
-    if (d.reasoning_content) reasoningContent = d.reasoning_content;
-    if (d.reasoning) reasoningContent = d.reasoning;
+    const reasoning = d.reasoning_content ?? d.reasoning;
+    if (typeof reasoning === "string") reasoningContent = (reasoningContent ?? "") + reasoning;
     if (d.tool_calls?.length) {
       for (const tc of d.tool_calls) {
         const idx = tc.index ?? 0;
         let b = tcBuilders.get(idx);
         if (!b) {
-          b = { id: tc.id || `call_${crypto.randomUUID().slice(0, 8)}`, type: tc.type || "function", function: { name: "", arguments: "" } };
+          b = { ...(tc.id !== undefined ? { id: tc.id } : {}), type: tc.type || "function", function: { name: "", arguments: "" } };
           tcBuilders.set(idx, b);
         }
         if (tc.id) b.id = tc.id;
         if (tc.type) b.type = tc.type;
-        if (tc.function?.name) b.function.name = tc.function.name;
+        if (tc.function?.name) b.function.name += tc.function.name;
         if (tc.function?.arguments) b.function.arguments += tc.function.arguments;
       }
     }
   }
 
-  const allToolCalls = [...tcBuilders.values()].map(normalizeToolCall).filter(Boolean);
+  const allToolCalls = [...tcBuilders.entries()].sort(([a], [b]) => a - b).map(([, call]) => normalizeToolCall(call));
   return { fullText, reasoningContent, allToolCalls };
 }
 

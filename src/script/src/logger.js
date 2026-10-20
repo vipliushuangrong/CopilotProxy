@@ -1,16 +1,21 @@
-import "./polyfill.js";
+import { config } from "./polyfill.js";
 import { t } from "./i18n.js";
 
 const ts = () => new Date().toLocaleTimeString("en-US", { hour12: false });
 let _plainMode = false;
 function setPlainMode(v) { _plainMode = v; }
 function _strip(s) { return _plainMode ? s.replace(/\x1b\[[0-9;]*m/g, "") : s; }
+function _redact(value) {
+  let text = String(value);
+  for (const key of [config.deepseekApiKey, config.mimoApiKey]) if (key) text = text.split(key).join("[REDACTED]");
+  return text;
+}
 
 // In WPF plain mode, write to stderr instead of stdout.
 // WPF reads stdout+stderr independently via two pipe readers — no single-pipe bottleneck.
 // stdout is kept silent in plain mode to avoid the 4KB pipe buffer blocking the event loop.
 function _plainLog(line) {
-  process.stderr.write(line, () => {});
+  process.stderr.write(_redact(line), () => {});
 }
 
 let _bannerCollapsed = [];
@@ -33,6 +38,7 @@ const _visLen = (s) => s.replace(/\x1b\[[0-9;]*m/g, "").length;
 
 // 向日志缓冲区推入一条消息并更新滚动偏移
 function _pushToBuffer(text, isDebug = false) {
+  text = _redact(text);
   const oldLen = _visibleBuffer().length;
   _buffer.push({ text, debug: isDebug, ts: ts() });
   while (_buffer.length > MAX_LOG_LINES) _buffer.shift();
@@ -235,6 +241,7 @@ function _redraw() {
 // ── logging ──
 
 function log(msg) {
+  msg = _redact(msg);
   if (_dashboard) {
     _pushToBuffer(msg, false);
   } else if (_plainMode) {
@@ -245,6 +252,7 @@ function log(msg) {
 }
 
 function warn(msg) {
+  msg = _redact(msg);
   if (_dashboard) {
     _pushToBuffer("\x1b[33m" + msg + "\x1b[0m", false);
   } else {
@@ -253,6 +261,7 @@ function warn(msg) {
 }
 
 function error(msg) {
+  msg = _redact(msg);
   if (_dashboard) {
     _pushToBuffer("\x1b[31m" + msg + "\x1b[0m", false);
   } else {
@@ -261,6 +270,7 @@ function error(msg) {
 }
 
 function debug(msg) {
+  msg = _redact(msg);
   if (_debugOn()) {
     if (_plainMode) _plainLog(`${ts()} ${msg}\n`);
     else process.stdout.write(`\x1b[90m${ts()}\x1b[0m ${msg}\n`, () => {});
@@ -269,6 +279,12 @@ function debug(msg) {
 }
 
 function reqLog({ tag, provider, model, preview, thinking, elapsed, sessionId, ctxLen }) {
+  tag = tag ? _redact(tag) : tag;
+  provider = _redact(provider);
+  model = model ? _redact(model) : model;
+  sessionId = sessionId ? _redact(sessionId) : sessionId;
+  thinking = thinking ? _redact(thinking) : thinking;
+  preview = _debugOn() && preview ? _redact(preview) : null;
   const tagPart = tag ? `[\x1b[35m${tag}\x1b[0m]` : "";
   const sessionPart = sessionId ? `\x1b[90m[ session ]\x1b[0m ( \x1b[36m${sessionId}\x1b[0m )` : "";
   const thinkPart = thinking ? `[\x1b[36m${thinking}\x1b[0m]` : "";
@@ -306,13 +322,14 @@ function reqLog({ tag, provider, model, preview, thinking, elapsed, sessionId, c
     if (_dashboard) {
       _pushToBuffer(msg, false);
     }
-    else { process.stdout.write(`\x1b[90m${ts()}\x1b[0m ${msg}\n`); }
+    else { process.stdout.write(_redact(`\x1b[90m${ts()}\x1b[0m ${msg}\n`)); }
     return;
   }
 
+  let initLine = "";
   if (!_dashboard && !_plainMode) {
     const initSuffix = "\u2014 \u2026 ";
-    const initLine = `\x1b[90m${ts()}\x1b[0m ${prefix}${trail}${initSuffix}`;
+    initLine = `\x1b[90m${ts()}\x1b[0m ${prefix}${trail}${initSuffix}`;
     process.stdout.write(initLine);
   }
 
@@ -325,7 +342,7 @@ function reqLog({ tag, provider, model, preview, thinking, elapsed, sessionId, c
     } else if (_plainMode) {
       _plainLog(`${ts()} ${_strip(prefix)}${tok}${_strip(trail)} →${pct} [${elapsed}ms]\n`);
     } else {
-      process.stdout.write(`\r${initLine}${tok}\x1b[32m→\x1b[0m${pct} [${elapsed}ms]\n`);
+      process.stdout.write(_redact(`\r${initLine}${tok}\x1b[32m→\x1b[0m${pct} [${elapsed}ms]\n`));
     }
   };
 }

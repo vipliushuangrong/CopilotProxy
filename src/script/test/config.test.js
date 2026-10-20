@@ -127,9 +127,11 @@ test("loads configuration before legacy module initialization without upstream c
     assert.equal(config.host, "127.0.0.2");
     assert.equal(getLanguage(), "en");
     process.env.DEEPSEEK_API_KEY = "updated-fixture";
-    assert.equal(config.deepseekApiKey, "updated-fixture");
+    const { config: startupConfig } = await import("./src/polyfill.js");
+    assert.equal(config, startupConfig);
+    assert.equal(config.deepseekApiKey, "startup-fixture");
     process.exit(0);
-  `, "SERVER_PORT=18080\nSERVER_HOST=127.0.0.2\nSNET_LANGUAGE=en\n");
+  `, "SERVER_PORT=18080\nSERVER_HOST=127.0.0.2\nSNET_LANGUAGE=en\nDEEPSEEK_API_KEY=startup-fixture\n");
 });
 
 test("polyfill preserves a real Bun object and its serve function", t => {

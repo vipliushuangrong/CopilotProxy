@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { ConcurrencyQueue } from "../src/concurrency.js";
 import { createReasoningStore } from "../src/reasoning-cache.js";
+import { mimoNullableSSE, mimoNullableJSON, mimoNullableToolSSE } from "./fixtures/mimo-nullable.js";
 
 const collect = async iterable => { const values = []; for await (const value of iterable) values.push(value); return values; };
 const descriptor = Object.freeze({ id: "ds/opaque:official", apiModel: "opaque:official", provider: "deepseek", thinking: { values: ["low", "high", "max"], default: null }, capabilities: { thinking: null, tools: null } });
@@ -63,6 +64,104 @@ test("MiMo uses its exact configured endpoint/key and does not invent effort or 
   assert.equal(captured.body.model, "Future-V9");
   assert.deepEqual(captured.body.thinking, { type: "enabled" });
   assert.equal(captured.body.reasoning_effort, undefined);
+});
+
+test("authentic MiMo nullable SSE role replay preserves text, null reasoning, real usage and finish across byte splits", async () => {
+  for (const size of [1, 17]) {
+    const bytes = new TextEncoder().encode(mimoNullableSSE);
+    const h = await setup(async () => new Response(new ReadableStream({ start(controller) {
+      for (let i = 0; i < bytes.length; i += size) controller.enqueue(bytes.slice(i, i + size));
+      controller.close();
+    } }), { headers: { "content-type": "text/event-stream" } }));
+    const events = await collect(h.execute(request({ model: { ...descriptor, id: "mimo/fixture", apiModel: "fixture", provider: "mimo" }, think: false })));
+    assert.equal(events.filter(event => event.type === "text").map(event => event.text).join(""), "OK");
+    assert.equal(events.filter(event => ["thinking", "tool_delta"].includes(event.type)).length, 0);
+    const done = events.at(-1);
+    assert.equal(done.type, "done");
+    assert.equal(done.finishReason, "stop");
+    assert.deepEqual(done.message, { role: "assistant", content: "OK", reasoning_content: null });
+    assert.deepEqual(done.usage, { completion_tokens: 2, prompt_tokens: 13, total_tokens: 15, completion_tokens_details: { reasoning_tokens: 0 }, prompt_tokens_details: null });
+    assert.equal(h.queue.running, 0);
+  }
+});
+
+test("authentic MiMo JSON replay preserves null tools with the same text, finish and usage semantics", async () => {
+  const h = await setup(async () => new Response(mimoNullableJSON, { headers: { "content-type": "application/json" } }));
+  const events = await collect(h.execute(request({ model: { ...descriptor, id: "mimo/fixture", apiModel: "fixture", provider: "mimo" }, upstreamStream: false, think: false })));
+  assert.equal(events.filter(event => event.type === "text").map(event => event.text).join(""), "OK");
+  assert.equal(events.filter(event => ["thinking", "tool_delta"].includes(event.type)).length, 0);
+  assert.deepEqual(events.at(-1).message, { content: "OK", role: "assistant", tool_calls: null });
+  assert.equal(events.at(-1).finishReason, "stop");
+  assert.deepEqual(events.at(-1).usage, { completion_tokens: 2, prompt_tokens: 13, total_tokens: 15, completion_tokens_details: { reasoning_tokens: 0 }, prompt_tokens_details: null });
+  assert.equal(h.queue.running, 0);
+});
+
+test("SSE role permits omitted, null and assistant only while invalid roles and delta arrays remain errors", async () => {
+  for (const role of [undefined, null, "assistant", "user", "tool", "", 0, false, {}, []]) {
+    const h = await setup(async () => sse([chunk({ role, content: "OK", tool_calls: null, reasoning_content: null }, "stop"), "[DONE]"]));
+    if (role == null || role === "assistant") {
+      assert.equal((await collect(h.execute(request()))).at(-1).message.content, "OK");
+    } else await assert.rejects(collect(h.execute(request())), error => error.status === 502 && error.code === "invalid_upstream_response");
+    assert.equal(h.queue.running, 0);
+  }
+  const h = await setup(async () => sse([chunk([], "stop"), "[DONE]"]));
+  await assert.rejects(collect(h.execute(request())), error => error.status === 502 && error.code === "invalid_upstream_response");
+  assert.equal(h.queue.running, 0);
+});
+
+test("authentic MiMo nullable tool fragments retain initial ID/name and assemble argument bytes once", async () => {
+  const bytes = new TextEncoder().encode(mimoNullableToolSSE);
+  const h = await setup(async () => new Response(new ReadableStream({ start(controller) {
+    for (let i = 0; i < bytes.length; i += 7) controller.enqueue(bytes.slice(i, i + 7));
+    controller.close();
+  } }), { headers: { "content-type": "text/event-stream" } }));
+  const tools = [{ type: "function", function: { name: "fixture_echo", parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: false } } }];
+  const events = await collect(h.execute(request({ model: { ...descriptor, id: "mimo/fixture", apiModel: "fixture", provider: "mimo" }, think: false, tools })));
+  const deltas = events.filter(event => event.type === "tool_delta").map(event => event.delta);
+  assert.equal(deltas.map(delta => delta.id ?? "").join(""), "call-mimo-fixture");
+  assert.equal(deltas.map(delta => delta.function?.name ?? "").join(""), "fixture_echo");
+  assert.equal(deltas.map(delta => delta.function?.arguments ?? "").join(""), '{"text": "ok"}');
+  assert.equal(deltas.some(delta => delta.id === null || delta.function?.name === null), false);
+  assert.deepEqual(events.at(-1).message.tool_calls, [{ id: "call-mimo-fixture", type: "function", function: { arguments: '{"text": "ok"}', name: "fixture_echo" } }]);
+  assert.equal(events.at(-1).finishReason, "tool_calls");
+  assert.deepEqual(events.at(-1).usage, { completion_tokens: 18, prompt_tokens: 103, total_tokens: 121, completion_tokens_details: { reasoning_tokens: 0 }, prompt_tokens_details: null });
+  assert.equal(h.queue.running, 0);
+});
+
+test("non-null malformed tool updates and null argument fragments remain upstream errors", async () => {
+  const initial = { index: 0, id: "call", type: "function", function: { name: "tool", arguments: "{}" } };
+  const invalid = [
+    ...[0, false, {}, []].map(id => ({ id })),
+    ...[0, false, {}, []].map(name => ({ function: { name } })),
+    ...[null, 0, false, {}, []].map(argumentsValue => ({ function: { arguments: argumentsValue } })),
+    { type: false },
+  ];
+  for (const update of invalid) {
+    const h = await setup(async () => sse([chunk({ tool_calls: [initial] }), chunk({ role: null, tool_calls: [{ index: 0, ...update }] }, "tool_calls"), "[DONE]"]));
+    await assert.rejects(collect(h.execute(request())), error => error.status === 502);
+    assert.equal(h.queue.running, 0);
+  }
+});
+
+test("null tool identity updates may precede real fields but completed calls require both ID and name", async () => {
+  const h = await setup(async () => sse([
+    chunk({ tool_calls: [{ index: 0, id: null, type: "function", function: { name: null, arguments: "" } }] }),
+    chunk({ role: null, tool_calls: [{ index: 0, id: "real-call", function: { name: "tool", arguments: "{}" } }] }, "tool_calls"), "[DONE]",
+  ]));
+  const events = await collect(h.execute(request()));
+  const first = events.find(event => event.type === "tool_delta").delta;
+  assert.equal(Object.hasOwn(first, "id"), false);
+  assert.equal(Object.hasOwn(first.function, "name"), false);
+  assert.deepEqual(events.at(-1).message.tool_calls, [{ id: "real-call", type: "function", function: { name: "tool", arguments: "{}" } }]);
+  assert.equal(h.queue.running, 0);
+  for (const call of [
+    { index: 0, id: null, type: "function", function: { name: "tool", arguments: "{}" } },
+    { index: 0, id: "call", type: "function", function: { name: null, arguments: "{}" } },
+  ]) {
+    const missing = await setup(async () => sse([chunk({ tool_calls: [call] }, "tool_calls"), "[DONE]"]));
+    await assert.rejects(collect(missing.execute(request())), error => error.status === 502);
+    assert.equal(missing.queue.running, 0);
+  }
 });
 
 test("JSON and fragmented SSE yield identical text, tools, reasoning, usage and finish", async () => {

@@ -11,6 +11,7 @@ import { createProviderTransport } from "../src/provider-transport.js";
 import { ConcurrencyQueue } from "../src/concurrency.js";
 import { createReasoningStore } from "../src/reasoning-cache.js";
 import { upstreamFixture, jsonReply, sseRecord } from "./fixtures/upstream.js";
+import { mimoNullableSSE, mimoNullableJSON, mimoNullableToolSSE } from "./fixtures/mimo-nullable.js";
 
 const tool = { type: "function", function: { name: "read_file", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } };
 async function fixture(t, handler = (_, res) => jsonReply(res), overrides = {}, models) {
@@ -161,6 +162,66 @@ test("OpenAI SSE emits tool argument/name fragments once and keeps real usage an
   assert.equal(deltas.map(d => d.function?.name ?? "").join(""), "read_file");
   assert.equal(chunks.at(-1).choices[0].finish_reason, "tool_calls");
   assert.equal(chunks.at(-1).usage.total_tokens, 26);
+});
+
+test("actual localhost HTTP replays authentic MiMo nullable shapes through JSON and SSE downstream", async t => {
+  for (const [contentType, raw] of [["text/event-stream", mimoNullableSSE], ["application/json", mimoNullableJSON]]) {
+    const upstream = await upstreamFixture((_, res) => { res.setHeader("content-type", contentType); res.end(raw); }, [{ id: "mimo-fixture", capabilities: { chat: true, thinking: true } }]);
+    t.after(upstream.close);
+    const f = await fixture(t, undefined, { deepseekApiKey: "", mimoApiKey: "fixture-mimo", baseUrlMiMo: upstream.url });
+    for (const stream of [false, true]) {
+      const response = await f.post("/v1/chat/completions", { model: "mimo/mimo-fixture", messages: request.messages, stream, thinking: { type: "disabled" }, max_completion_tokens: 8 });
+      assert.equal(response.status, 200);
+      if (!stream) {
+        const data = await response.json();
+        assert.equal(data.choices[0].message.content, "OK");
+        assert.equal(data.choices[0].message.tool_calls ?? null, null);
+        assert.equal(data.choices[0].finish_reason, "stop");
+        assert.deepEqual(data.usage, { completion_tokens: 2, prompt_tokens: 13, total_tokens: 15, completion_tokens_details: { reasoning_tokens: 0 }, prompt_tokens_details: null });
+        if (contentType === "text/event-stream") assert.equal(data.choices[0].message.reasoning_content, null);
+        else assert.equal(data.choices[0].message.tool_calls, null);
+      } else {
+        const records = (await response.text()).split("\n\n").filter(Boolean).map(line => line.slice(6));
+        assert.equal(records.pop(), "[DONE]");
+        const chunks = records.map(JSON.parse);
+        assert.equal(chunks.map(record => record.choices[0].delta.content ?? "").join(""), "OK");
+        assert.equal(chunks.some(record => record.error || record.choices[0].delta.tool_calls || typeof record.choices[0].delta.reasoning_content === "string"), false);
+        assert.equal(chunks.at(-1).choices[0].finish_reason, "stop");
+        assert.deepEqual(chunks.at(-1).usage, { completion_tokens: 2, prompt_tokens: 13, total_tokens: 15, completion_tokens_details: { reasoning_tokens: 0 }, prompt_tokens_details: null });
+      }
+      await until(() => f.queue.running === 0);
+    }
+    assert.equal(upstream.calls.length, 2);
+  }
+});
+
+test("actual localhost HTTP preserves authentic MiMo nullable tool updates through JSON and SSE downstream", async t => {
+  const upstream = await upstreamFixture((_, res) => { res.setHeader("content-type", "text/event-stream"); res.end(mimoNullableToolSSE); }, [{ id: "mimo-fixture", capabilities: { chat: true, tools: true, thinking: true } }]);
+  t.after(upstream.close);
+  const f = await fixture(t, undefined, { deepseekApiKey: "", mimoApiKey: "fixture-mimo", baseUrlMiMo: upstream.url });
+  const tools = [{ type: "function", function: { name: "fixture_echo", parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: false } } }];
+  for (const stream of [false, true]) {
+    const response = await f.post("/v1/chat/completions", { model: "mimo/mimo-fixture", messages: request.messages, tools, stream, thinking: { type: "disabled" }, max_completion_tokens: 128 });
+    assert.equal(response.status, 200);
+    if (!stream) {
+      const data = await response.json();
+      assert.deepEqual(data.choices[0].message.tool_calls, [{ id: "call-mimo-fixture", type: "function", function: { arguments: '{"text": "ok"}', name: "fixture_echo" } }]);
+      assert.equal(data.choices[0].finish_reason, "tool_calls");
+      assert.equal(data.usage.total_tokens, 121);
+    } else {
+      const records = (await response.text()).split("\n\n").filter(Boolean).map(line => line.slice(6));
+      assert.equal(records.pop(), "[DONE]");
+      const chunks = records.map(JSON.parse);
+      const deltas = chunks.flatMap(record => record.choices[0].delta.tool_calls ?? []);
+      assert.equal(deltas.map(delta => delta.id ?? "").join(""), "call-mimo-fixture");
+      assert.equal(deltas.map(delta => delta.function?.name ?? "").join(""), "fixture_echo");
+      assert.equal(deltas.map(delta => delta.function?.arguments ?? "").join(""), '{"text": "ok"}');
+      assert.equal(deltas.some(delta => delta.id === null || delta.function?.name === null), false);
+      assert.equal(chunks.at(-1).choices[0].finish_reason, "tool_calls");
+      assert.equal(chunks.at(-1).usage.total_tokens, 121);
+    }
+    await until(() => f.queue.running === 0);
+  }
 });
 
 test("native emitted assistant cache roundtrips object arguments and null content under exact explicit session", async t => {

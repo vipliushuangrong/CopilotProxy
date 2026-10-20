@@ -186,7 +186,7 @@ export function createProviderTransport({ config = startupConfig, fetchImpl = gl
           if (choice.index !== undefined && choice.index !== 0) throw malformed("Upstream returned an unsupported choice index");
           if (choice.finish_reason != null) finishReason = choice.finish_reason;
           const delta = choice.delta ?? {};
-          if (typeof delta !== "object" || Array.isArray(delta) || (delta.role !== undefined && delta.role !== "assistant")) throw malformed("Upstream returned an invalid assistant delta");
+          if (typeof delta !== "object" || Array.isArray(delta) || (delta.role != null && delta.role !== "assistant")) throw malformed("Upstream returned an invalid assistant delta");
           if (delta.content !== undefined && delta.content !== null) {
             if (typeof delta.content !== "string") throw malformed("Upstream text delta must be a string");
             message.content = (message.content ?? "") + delta.content;
@@ -208,12 +208,14 @@ export function createProviderTransport({ config = startupConfig, fetchImpl = gl
               if (field === "function" || field === "custom") {
                 call[field] ??= {};
                 for (const [name, text] of Object.entries(value)) {
+                  if (field === "function" && name === "name" && text === null) { delete part[field][name]; continue; }
                   if (["name", "arguments", "input"].includes(name)) {
                     if (typeof text !== "string") throw malformed("Tool fragments must be strings");
                     call[field][name] = (call[field][name] || "") + text;
                   } else call[field][name] = structuredClone(text);
                 }
               } else if (field === "id") {
+                if (value === null) { delete part.id; continue; }
                 if (typeof value !== "string") throw malformed("Tool call ID fragments must be strings");
                 call.id = (call.id || "") + value;
               } else call[field] = structuredClone(value);
@@ -223,7 +225,10 @@ export function createProviderTransport({ config = startupConfig, fetchImpl = gl
           }
         }
         if (!terminated || typeof finishReason !== "string" || !finishReason) throw new APIError(502, "", "Upstream stream ended without a finish reason and DONE marker", false, "truncated_upstream_stream");
-        if (calls.size) message.tool_calls = [...calls.entries()].sort(([a], [b]) => a - b).map(([, call]) => returnedToolCall(call, request.tools));
+        if (calls.size) message.tool_calls = [...calls.entries()].sort(([a], [b]) => a - b).map(([, call]) => {
+          if (typeof call.id !== "string" || !call.id) throw malformed("Upstream streamed tool call requires a nonempty ID");
+          return returnedToolCall(call, request.tools);
+        });
       }
       if (signal.aborted) throw abortError(signal);
       if (typeof message.reasoning_content === "string") reasoningStore.put(scope, createReasoningHistory(body.messages).identity(message), message.reasoning_content);

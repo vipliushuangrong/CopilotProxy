@@ -1,43 +1,56 @@
-// ── Concurrency Queue & Retry System ──
+// ── Bounded Concurrency Queues ──
 // Enriched from https://github.com/punal100/antigravity-copilot
 //
-// Semaphore-based concurrency limiter with separate queues for
-// thinking vs standard models. Retry with exponential backoff
-// matching Antigravity IDE's aggressive retry approach.
+// Lease-based limiter with separate queues for actual request thinking state.
 
-import "./polyfill.js";
+import { config } from "./polyfill.js";
 import { t } from "./i18n.js";
 import { log as modLog } from "./logger.js";
 const log = (msg) => modLog(`[queue] ${msg}`);
 
 // ── Config helpers ──
-const _configCache = { value: null, ts: 0 };
-const _CONFIG_TTL = 1000;
 function getConfig() {
-  const now = Date.now();
-  if (_configCache.value !== null && now - _configCache.ts < _CONFIG_TTL) return _configCache.value;
-  _configCache.value = {
-    thinkingConcurrency: Math.max(1, parseInt(Bun.env.CONCURRENCY_THINKING || "5", 10)),
-    standardConcurrency: Math.max(1, parseInt(Bun.env.CONCURRENCY_STANDARD || "15", 10)),
-    maxRetries: Math.max(0, parseInt(Bun.env.RETRY_MAX || "6", 10)),
-    retryBaseDelayMs: Math.max(50, parseInt(Bun.env.RETRY_BASE_DELAY_MS || "100", 10)),
-    thinkingTimeoutMs: Math.max(10000, parseInt(Bun.env.THINKING_TIMEOUT_MS || "300000", 10)),
-    requestTimeoutMs: Math.max(10000, parseInt(Bun.env.REQUEST_TIMEOUT_MS || "300000", 10)),
-    maxRequestBodyBytes: Math.max(262144, parseInt(Bun.env.MAX_REQUEST_BODY_BYTES || "67108864", 10)),
+  return {
+    thinkingConcurrency: config.thinkingConcurrency,
+    standardConcurrency: config.standardConcurrency,
+    maxQueueSize: config.maxQueueSize,
+    queueTimeoutMs: config.queueTimeoutMs,
+    maxRetries: config.maxRetries,
+    retryBaseDelayMs: config.retryBaseDelayMs,
+    thinkingTimeoutMs: config.thinkingTimeoutMs,
+    requestTimeoutMs: config.requestTimeoutMs,
+    maxRequestBodyBytes: config.maxRequestBodyBytes,
     truncateToolOutput: Bun.env.TRUNCATE_TOOL_OUTPUT !== "false",
     maxToolOutputChars: Math.max(1000, parseInt(Bun.env.MAX_TOOL_OUTPUT_CHARS || "12000", 10)),
     toolOutputHeadChars: Math.max(0, parseInt(Bun.env.TOOL_OUTPUT_HEAD_CHARS || "6000", 10)),
     toolOutputTailChars: Math.max(0, parseInt(Bun.env.TOOL_OUTPUT_TAIL_CHARS || "2000", 10)),
   };
-  _configCache.ts = now;
-  return _configCache.value;
 }
 
 // ── ConcurrencyQueue ──
 
+function positiveInteger(value, name, min = 1) {
+  if (!Number.isSafeInteger(value) || value < min) throw new RangeError(`${name} must be an integer >= ${min}`);
+  return value;
+}
+
+function queueError(message, code, status, cause) {
+  const error = new Error(message, { cause });
+  error.name = code === "REQUEST_ABORTED" ? "AbortError" : "QueueError";
+  error.code = code;
+  error.status = status;
+  return error;
+}
+
+function aborted(signal) {
+  return queueError("Request aborted", "REQUEST_ABORTED", 499, signal.reason);
+}
+
 export class ConcurrencyQueue {
-  constructor(maxConcurrency = 2, name = "default") {
-    this.maxConcurrency = maxConcurrency;
+  constructor(maxConcurrency = 2, name = "default", { maxQueueSize = config.maxQueueSize, timeoutMs = config.queueTimeoutMs } = {}) {
+    this.maxConcurrency = positiveInteger(maxConcurrency, "maxConcurrency");
+    this.maxQueueSize = positiveInteger(maxQueueSize, "maxQueueSize", 0);
+    this.timeoutMs = positiveInteger(timeoutMs, "timeoutMs");
     this.name = name;
     this.running = 0;
     this.queue = [];
@@ -57,81 +70,81 @@ export class ConcurrencyQueue {
   }
 
   setMaxConcurrency(max) {
-    this.maxConcurrency = Math.max(1, max);
+    this.maxConcurrency = positiveInteger(max, "maxConcurrency");
     this._releaseNext();
   }
 
-  async run(fn, priority = 0) {
-    await this.acquire(priority);
+  async run(fn, priority = 0, opts = {}) {
+    const release = await this.acquire(priority, opts);
     try {
-      return await fn();
+      if (opts.signal?.aborted) throw aborted(opts.signal);
+      // Running work owns signal propagation; retain its slot until it settles.
+      return await fn(opts.signal);
     } finally {
-      this.release();
+      release();
     }
   }
 
-  // Thread-safety: Node.js/Bun run JS on a single thread with an event loop.
-  // All synchronous code between await points runs atomically — there are no
-  // preemptive context switches. The _totalQueued++ and running++ operations
-  // are safe because they happen in the same synchronous block as the capacity
-  // check (no await between check and increment).
-  async acquire(priority = 0) {
+  async acquire(priority = 0, { signal, timeoutMs = this.timeoutMs } = {}) {
+    positiveInteger(timeoutMs, "timeoutMs");
+    if (signal?.aborted) throw aborted(signal);
+    if (this.running < this.maxConcurrency) {
+      this._totalQueued++;
+      return this._lease();
+    }
+    if (this.queue.length >= this.maxQueueSize) throw queueError("Queue capacity exceeded", "QUEUE_FULL", 503);
     this._totalQueued++;
-    if (this.running >= this.maxConcurrency) {
-      // H3: Add configurable timeout to prevent indefinite deadlock
-      const cfg = getConfig();
-      const timeoutMs = Math.max(30000, cfg.requestTimeoutMs || 120000);
+    return new Promise((resolve, reject) => {
       let timer = null;
-      await new Promise((resolve, reject) => {
-        const item = { resolve, reject, priority };
-        let inserted = false;
-        let settled = false; // prevent double-settle from timeout + release
-        for (let i = 0; i < this.queue.length; i++) {
-          if (priority > this.queue[i].priority) {
-            this.queue.splice(i, 0, item);
-            inserted = true;
-            break;
-          }
-        }
-        if (!inserted) this.queue.push(item);
-        // Wrap resolve/reject to track settlement
-        const origResolve = item.resolve;
-        const origReject = item.reject;
-        item.resolve = () => { if (!settled) { settled = true; origResolve(); } };
-        item.reject = (err) => { if (!settled) { settled = true; origReject(err); } };
-        // Timeout guard: reject if queued too long
-        timer = setTimeout(() => {
-          const idx = this.queue.indexOf(item);
-          if (idx >= 0) { this.queue.splice(idx, 1); item.reject(new Error("Queue acquire timeout")); }
-        }, timeoutMs);
-      }).finally(() => { if (timer) clearTimeout(timer); });
-    }
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const item = {
+        priority,
+        grant: () => {
+          cleanup();
+          resolve(this._lease());
+        },
+        reject: error => {
+          const index = this.queue.indexOf(item);
+          if (index < 0) return;
+          this.queue.splice(index, 1);
+          cleanup();
+          reject(error);
+        },
+      };
+      const onAbort = () => item.reject(aborted(signal));
+      const index = this.queue.findIndex(waiting => priority > waiting.priority);
+      if (index < 0) this.queue.push(item);
+      else this.queue.splice(index, 0, item);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(() => item.reject(queueError("Queue acquire timeout", "QUEUE_TIMEOUT", 504)), timeoutMs);
+    });
+  }
+
+  _lease() {
     this.running++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.running--;
+      this._totalProcessed++;
+      this._releaseNext();
+    };
   }
 
-  release() {
-    this.running--;
-    this._totalProcessed++;
-    this._releaseNext();
-  }
-
-  // H1: Use 'if' not 'while' — each release() vacates exactly one slot.
-  // 'while' causes concurrency limit violation because running++ happens
-  // in the microtask after resolve(), not synchronously.
   _releaseNext() {
-    if (this.running < this.maxConcurrency && this.queue.length > 0) {
-      const next = this.queue.shift();
-      if (next) next.resolve();
+    // grant() reserves synchronously before any waiter resumes in a microtask.
+    while (this.running < this.maxConcurrency && this.queue.length > 0) {
+      this.queue.shift().grant();
     }
   }
 
-  // H2: Reject all queued items instead of resolving — resolving creates
-  // a stampede that bypasses the concurrency limit entirely.
   clearQueue() {
-    const err = new Error("Queue cleared");
-    err.name = "QueueClearedError";
-    for (const item of this.queue) item.reject(err);
-    this.queue = [];
+    const error = queueError("Queue cleared", "QUEUE_CLEARED", 503);
+    for (const item of [...this.queue]) item.reject(error);
   }
 }
 
@@ -208,6 +221,7 @@ export class ModelConcurrencyManager {
     const cfg = getConfig();
     this.thinkingQueue = new ConcurrencyQueue(cfg.thinkingConcurrency, "thinking");
     this.standardQueue = new ConcurrencyQueue(cfg.standardConcurrency, "standard");
+    this._legacyLeases = new Map();
     _instance = this;
   }
 
@@ -216,50 +230,40 @@ export class ModelConcurrencyManager {
     return _instance;
   }
 
-  async runRequest(modelName, fn, enableRetry = true) {
-    const isThinking = this._isThinkingModel(modelName);
-    const queue = isThinking ? this.thinkingQueue : this.standardQueue;
-    const cfg = getConfig();
-
-    const executeWithRetry = async () => {
-      if (!enableRetry || cfg.maxRetries <= 0) return fn();
-
-      return retryWithBackoff(fn, {
-        maxRetries: cfg.maxRetries,
-        baseDelayMs: cfg.retryBaseDelayMs,
-        onRetry: (attempt, delayMs, err) => {
-          log(t("retryAttempt", attempt, cfg.maxRetries, delayMs, modelName || "?"));
-        },
-      });
-    };
-
-    const priority = isThinking ? 0 : 1;
-    return queue.run(executeWithRetry, priority);
+  async runRequest(modelName, fn, enableRetry = true, opts = {}) {
+    // enableRetry remains positional for legacy callers; the transport owns retries.
+    const queue = opts.thinking === true ? this.thinkingQueue : this.standardQueue;
+    return queue.run(fn, opts.priority ?? 0, opts);
   }
 
-  async acquireModel(modelName) {
-    const isThinking = this._isThinkingModel(modelName);
-    const queue = isThinking ? this.thinkingQueue : this.standardQueue;
-    const priority = isThinking ? 0 : 1;
-    await queue.acquire(priority);
+  async acquireModel(modelName, opts = {}) {
+    const queue = opts.thinking === true ? this.thinkingQueue : this.standardQueue;
+    const release = await queue.acquire(opts.priority ?? 0, opts);
+    const leases = this._legacyLeases.get(modelName) ?? [];
+    this._legacyLeases.set(modelName, leases);
+    const releaseOnce = () => {
+      const index = leases.indexOf(releaseOnce);
+      if (index < 0) return;
+      leases.splice(index, 1);
+      if (leases.length === 0) this._legacyLeases.delete(modelName);
+      release();
+    };
+    leases.push(releaseOnce);
+    return releaseOnce;
   }
 
   releaseModel(modelName) {
-    const isThinking = this._isThinkingModel(modelName);
-    const queue = isThinking ? this.thinkingQueue : this.standardQueue;
-    if (queue.running <= 0) return; // underflow guard — prevents negative concurrency
-    queue.release();
-  }
-
-  _isThinkingModel(modelName) {
-    if (!modelName) return false;
-    return /\bthinking\b|\breasoning\b|deep.?seek.*r1|\bo1\b|\bo3\b/i.test(modelName);
+    this._legacyLeases.get(modelName)?.[0]?.();
   }
 
   updateFromConfig() {
     const cfg = getConfig();
     this.thinkingQueue.setMaxConcurrency(cfg.thinkingConcurrency);
     this.standardQueue.setMaxConcurrency(cfg.standardConcurrency);
+    for (const queue of [this.thinkingQueue, this.standardQueue]) {
+      queue.maxQueueSize = cfg.maxQueueSize;
+      queue.timeoutMs = cfg.queueTimeoutMs;
+    }
   }
 
   getStats() {
@@ -269,9 +273,9 @@ export class ModelConcurrencyManager {
     };
   }
 
-  getTimeoutMs(modelName) {
+  getTimeoutMs(modelName, opts = {}) {
     const cfg = getConfig();
-    return this._isThinkingModel(modelName) ? cfg.thinkingTimeoutMs : cfg.requestTimeoutMs;
+    return opts.thinking === true ? cfg.thinkingTimeoutMs : cfg.requestTimeoutMs;
   }
 
   clearQueues() {
